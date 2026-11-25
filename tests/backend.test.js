@@ -1,0 +1,322 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+function makeTempDb(t) {
+  const tmpDb = path.join(os.tmpdir(), 'labelcheck_backend_test_' + Date.now() + '_' + Math.random().toString(16).slice(2) + '.db');
+  t.after(() => {
+    [tmpDb, tmpDb + '-wal', tmpDb + '-shm'].forEach((f) => {
+      if (fs.existsSync(f)) { try { fs.unlinkSync(f); } catch (_) {} }
+    });
+  });
+  return createDbInstance(tmpDb);
+}
+
+const parsers = require('../backend/parsers.js');
+const { createDbInstance, verifyPassword } = require('../backend/db.js');
+
+const samplePo = {
+  poNumber: 'JF-884920',
+  buyer: 'Joe Fresh',
+  style: 'JF26-K104',
+  color: 'Navy Stripe',
+  labelType: 'Hangtag',
+  items: [
+    { size: 's', upc: '058703198203', qty: 1200 },
+    { size: 'M', upc: '058703198210', qty: 1800 }
+  ]
+};
+
+test('Parser Excel (.xlsx) membaca baris item, menormalkan ukuran (L-03), dan mendeteksi sheet tersembunyi (M-14)', () => {
+  const validBuf = parsers.buildSampleXlsx(samplePo, false);
+  const parsed = parsers.parseXlsxBuffer(validBuf);
+  const res = parsers.extractAndValidateTable(parsed, samplePo.color, samplePo.labelType);
+
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.items.length, 2);
+  assert.equal(res.items[0].size, 'S');
+  // buildSampleXlsx menambahkan +250 pada item terakhir untuk simulasi revisi R2
+  assert.equal(res.items[1].qty, 2050);
+
+  // Sheet tersembunyi (M-14)
+  const hiddenBuf = parsers.buildSampleXlsx(samplePo, true);
+  const parsedHidden = parsers.parseXlsxBuffer(hiddenBuf);
+  const resHidden = parsers.extractAndValidateTable(parsedHidden, samplePo.color, samplePo.labelType);
+  assert.equal(parsedHidden.hiddenSheets.includes('OldDraft_Hidden'), true);
+  assert.equal(resHidden.warnings.some(w => w.includes('M-14')), true);
+});
+
+test('Parser CSV mendeteksi formula gagal #N/A (M-13) dan check digit UPC salah (L-02)', () => {
+  const csvContent = 'Style;Color;Size;UPC;Qty\nJF26-K104;Navy Stripe;S;#N/A;1200\nJF26-K104;Navy Stripe;M;058703198219;1500';
+  const parsed = parsers.parseCsvBuffer(Buffer.from(csvContent, 'utf8'));
+  const res = parsers.extractAndValidateTable(parsed, 'Navy Stripe', 'Hangtag');
+
+  assert.equal(res.errors.some(e => e.includes('M-13')), true);
+  assert.equal(res.errors.some(e => e.includes('L-02')), true);
+});
+
+test('Parser PDF membaca teks Layout Approval dan mengekstrak UPC 12 digit (L-01, L-02)', () => {
+  const pdfBuf = parsers.buildSamplePdf(samplePo);
+  const res = parsers.parsePdfLayoutBuffer(pdfBuf, samplePo.color, samplePo.labelType);
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.items.length, 2);
+  assert.equal(res.items[0].upc, '058703198203');
+  assert.equal(res.items[1].upc, '058703198210');
+});
+
+test('Validasi silang Excel vs PDF (L-05), diff revisi (M-09), dan hash SHA-256 (L-04)', () => {
+  const xlsBuf = parsers.buildSampleXlsx(samplePo, false);
+  const pdfBuf = parsers.buildSamplePdf(samplePo);
+
+  const xlsRes = parsers.extractAndValidateTable(parsers.parseXlsxBuffer(xlsBuf), samplePo.color, samplePo.labelType);
+  const pdfRes = parsers.parsePdfLayoutBuffer(pdfBuf, samplePo.color, samplePo.labelType);
+  const comp = parsers.compareAndBuildDiff(samplePo, xlsRes, pdfRes);
+
+  assert.equal(comp.valid, true);
+  assert.equal(comp.errors.length, 0);
+  assert.equal(comp.diff.some(d => d.includes('1800') && d.includes('2050')), true);
+  assert.equal(parsers.sha256(xlsBuf).length, 64);
+});
+
+test('Database SQLite: init bersih tanpa data dummy, autentikasi password scrypt (U-01), dan blokir perangkat dicabut (MB-09)', (t) => {
+  const store = makeTempDb(t);
+  store.resetToDemo();
+  const snap = store.getStateSnapshot();
+  assert.equal(snap.users.length >= 1, true);
+  assert.equal(snap.users.some(u => u.username === 'damzaja'), true);
+  assert.equal(snap.pos.length, 0);
+  assert.equal(snap.srs.length, 0);
+  assert.equal(snap.receipts.length, 0);
+  assert.equal(snap.devices.length, 0);
+
+  // Login berhasil dengan akun admin damzaja & password kaleng232432
+  const okLogin = store.loginUser({ username: 'damzaja', password: 'kaleng232432', deviceToken: 'a8f1-9c3b-7e21' });
+  assert.equal(okLogin.ok, true);
+  assert.equal(okLogin.user.username, 'damzaja');
+  assert.equal(typeof okLogin.sessionToken, 'string');
+
+  // Login gagal jika kata sandi salah
+  const badPass = store.loginUser({ username: 'damzaja', password: 'salah123', deviceToken: 'a8f1-9c3b-7e21' });
+  assert.equal(badPass.ok, false);
+
+  // Simulasikan perangkat dicabut dan uji pemblokiran
+  const testSnap = JSON.parse(JSON.stringify(snap));
+  testSnap.users.push({ username: 'operator1', name: 'Operator Gudang', role: 'gudang', password: 'password123', disabled: false });
+  testSnap.devices.push({ id: 'DEV-99', token: 'a8f1-9c3b-7e21', owner: 'Operator Gudang', type: 'Ponsel', active: false });
+  store.syncFromClient(testSnap);
+
+  const revokedLogin = store.loginUser({ username: 'operator1', password: 'password123', deviceToken: 'a8f1-9c3b-7e21' });
+  assert.equal(revokedLogin.ok, false);
+  assert.equal(revokedLogin.error.includes('dicabut'), true);
+
+  // Kembalikan daftar user ke kondisi semula (hanya pertahankan user asli)
+  snap.users = snap.users.filter(u => u.username !== 'operator1');
+  store.syncFromClient(snap);
+  store.resetToDemo();
+});
+
+test('Database SQLite: pendaftaran PO baru via unggah Excel/PDF (processPoUpload) dan simpan foto bukti sampel (saveEvidencePhoto)', (t) => {
+  const store = makeTempDb(t);
+  store.resetToDemo();
+  const xlsBuf = parsers.buildSampleXlsx(samplePo, false);
+  const pdfBuf = parsers.buildSamplePdf(samplePo);
+
+  const upRes = store.processPoUpload({
+    poNumber: 'PO-TEST-9001',
+    buyer: 'Joe Fresh',
+    supplier: 'Avery Dennison',
+    style: 'JF26-K104',
+    color: 'Navy Stripe',
+    adapter: 'Joe Fresh · Hangtag',
+    byUser: 'Damzaja (Administrator)',
+    xlsName: 'OrderForm_9001.xlsx',
+    xlsBase64: xlsBuf.toString('base64'),
+    pdfName: 'LayoutApproval_9001.pdf',
+    pdfBase64: pdfBuf.toString('base64')
+  });
+
+  assert.equal(upRes.ok, true);
+  assert.equal(upRes.rev, 'R1');
+  assert.equal(upRes.state.pos.length, 1);
+
+  // Simpan foto bukti (MB-05)
+  const fakePngBase64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const ev = store.saveEvidencePhoto({
+    poNumber: 'PO-TEST-9001',
+    box: 1,
+    upc: '058703198203',
+    userName: 'Damzaja (Administrator)',
+    dataUrl: fakePngBase64
+  });
+  assert.equal(ev.ok, true);
+  assert.equal(typeof ev.filePath, 'string');
+
+  // Proteksi data: syncFromClient dengan array kosong dari tab browser lama TIDAK boleh menghapus PO/Job di server
+  store.syncFromClient({ pos: [], jobs: [], packingLists: [], srs: [], receipts: [] });
+  assert.equal(store.getStateSnapshot().pos.length, 1);
+
+  // Bersihkan kembali database setelah pengujian agar tetap 0 data dummy
+  store.resetToDemo();
+});
+
+test('Database SQLite: pengiriman Sample Request ke buyer wajib RWBILL/AWB dan dokumen penunjang', (t) => {
+  const store = makeTempDb(t);
+  store.syncFromClient({
+    srs: [{
+      id: 'SR-TEST-9901',
+      buyer: 'Joe Fresh',
+      style: 'S7WR080010',
+      color: 'SLATE BLUE',
+      size: 'S',
+      qty: 2,
+      requiredLabels: ['Hangtag (Price Ticket RFID)'],
+      shipDate: '2026-11-25',
+      status: 'Lulus periksa',
+      source: 'Form aplikasi',
+      createdBy: 'Tiya',
+      history: [{ status: 'Lulus periksa', by: 'Saenudin', at: '2026-11-19 14:00' }]
+    }]
+  });
+
+  // Harus ditolak bila nomor RWBILL / file bukti kosong
+  const missingAwb = store.saveSrShipment({ srId: 'SR-TEST-9901', courier: 'DHL Express', awbNumber: '', byUser: 'Tiya' });
+  assert.equal(missingAwb.ok, false);
+  const missingFile = store.saveSrShipment({ srId: 'SR-TEST-9901', courier: 'DHL Express', awbNumber: '774892013845', byUser: 'Tiya' });
+  assert.equal(missingFile.ok, false);
+
+  // Kirim lengkap dengan RWBILL + dokumen penunjang -> status menjadi Terkirim
+  const okShip = store.saveSrShipment({
+    srId: 'SR-TEST-9901',
+    courier: 'DHL Express',
+    awbNumber: '774892013845',
+    shippedDate: '2026-11-19',
+    note: 'Dikirim ke Toronto',
+    byUser: 'Tiya',
+    awbFile: { name: 'AWB_774892013845.pdf', base64: Buffer.from('%PDF-1.4 AWB').toString('base64') },
+    extraDocs: [{ name: 'Commercial_Invoice.pdf', base64: Buffer.from('%PDF-1.4 INV').toString('base64') }]
+  });
+  assert.equal(okShip.ok, true);
+  const srAfter = okShip.state.srs.find((x) => x.id === 'SR-TEST-9901');
+  assert.equal(srAfter.status, 'Terkirim');
+  assert.equal(srAfter.decision, 'LULUS');
+  assert.equal(srAfter.shipment.awbNumber, '774892013845');
+  assert.equal(srAfter.shipment.documents.length, 2);
+
+  // Tambah dokumen susulan (POD)
+  const addPod = store.saveSrShipment({
+    srId: 'SR-TEST-9901',
+    appendOnly: true,
+    byUser: 'Tiya',
+    extraDocs: [{ name: 'POD_Signed.pdf', kind: 'Proof of Delivery (POD)', base64: Buffer.from('%PDF-1.4 POD').toString('base64') }]
+  });
+  assert.equal(addPod.ok, true);
+  assert.equal(addPod.shipment.documents.length, 3);
+
+  // Simpan metadata SR (docref fields), dokumen acuan BOM, dan respon buyer (Appendix 1-3)
+  store.syncFromClient({
+    srs: [Object.assign({}, srAfter, {
+      jobCode: '2615-1245',
+      sampleType: 'Production / Shipment (TOP Sample)',
+      submissionRound: 2,
+      destination: 'Canada Retail (Loblaw / Joe Fresh)',
+      packMethod: 'Folded (Lipat standar BOM)',
+      season: 'Q1 2027 / Spring 3',
+      attnBuyer: 'Naomi Soeandy',
+      notes: 'Posisi care label kiri dalam'
+    })]
+  });
+  const refRes = store.saveSrRefDoc({
+    srId: 'SR-TEST-9901',
+    byUser: 'Tiya',
+    files: [{ name: 'S7WR080010_BOM.pdf', base64: Buffer.from('%PDF-1.4 BOM').toString('base64') }]
+  });
+  assert.equal(refRes.ok, true);
+  assert.equal(refRes.refDocs.length, 1);
+
+  const fbRes = store.saveSrBuyerFeedback({
+    srId: 'SR-TEST-9901',
+    status: 'Approved',
+    reviewer: 'Naomi Soeandy',
+    date: '2026-11-21',
+    comment: 'Approved for bulk production',
+    byUser: 'Tiya'
+  });
+  assert.equal(fbRes.ok, true);
+  const srFinal = fbRes.state.srs.find((x) => x.id === 'SR-TEST-9901');
+  assert.equal(srFinal.jobCode, '2615-1245');
+  assert.equal(srFinal.submissionRound, 2);
+  assert.equal(srFinal.refDocs.length, 1);
+  assert.equal(srFinal.buyerFeedback.status, 'Approved');
+  assert.equal(srFinal.buyerFeedback.reviewer, 'Naomi Soeandy');
+
+  // Hapus dokumen acuan yang salah -> berhasil; hapus satu-satunya RWBILL -> ditolak
+  const delRef = store.deleteSrDoc({ srId: 'SR-TEST-9901', section: 'ref', filePath: srFinal.refDocs[0].filePath, byUser: 'Tiya' });
+  assert.equal(delRef.ok, true);
+  assert.equal(delRef.state.srs.find((x) => x.id === 'SR-TEST-9901').refDocs.length, 0);
+  const awbDoc = srFinal.shipment.documents.find((d) => d.kind === 'RWBILL / AWB');
+  const delSoleAwb = store.deleteSrDoc({ srId: 'SR-TEST-9901', section: 'shipment', filePath: awbDoc.filePath, byUser: 'Tiya' });
+  assert.equal(delSoleAwb.ok, false);
+
+  // Bersihkan folder bukti test
+  const shipFolder = path.join(__dirname, '..', 'storage', 'shipments', 'SR-TEST-9901');
+  t.after(() => { try { fs.rmSync(shipFolder, { recursive: true, force: true }); } catch (e) {} });
+});
+
+test('BUG-01 & BUG-03: verifyPassword menolak salt/hash kosong dan syncFromClient tidak merusak data user/revisi PO dari tab non-admin', (t) => {
+  const store = makeTempDb(t);
+
+  // BUG-03: verifyPassword harus menolak salt atau expectedHash kosong
+  assert.equal(verifyPassword('1234', '', ''), false);
+  assert.equal(verifyPassword('', '', ''), false);
+
+  // Buat akun non-admin (gudang) dan PO dengan 2 revisi melalui admin/internal sync
+  store.syncFromClient({
+    users: [{ username: 'budi_gudang', name: 'Budi', role: 'gudang', password: 'password123', disabled: false }],
+    pos: [{
+      poNumber: 'JF-SYNC-01',
+      buyer: 'Joe Fresh',
+      supplier: 'r-pac',
+      style: 'JF26-K104',
+      color: 'Navy Stripe',
+      labelType: 'Hangtag',
+      market: 'CA',
+      activeRevision: 'R2',
+      items: [{ size: 'S', upc: '058703198203', qty: 1200 }],
+      revisions: [
+        { rev: 'R1', date: '2026-11-18', status: 'Lama', by: 'Admin' },
+        { rev: 'R2', date: '2026-11-19', status: 'Aktif', by: 'Admin' }
+      ]
+    }]
+  });
+
+  const loginBudi = store.loginUser({ username: 'budi_gudang', password: 'password123' });
+  assert.equal(loginBudi.ok, true);
+  const budiToken = loginBudi.sessionToken;
+
+  // Simulasikan tab lama milik non-admin (Budi) yang mengirim users terbatas dan PO dengan 1 revisi saja (stale)
+  store.syncFromClient({
+    users: [{ username: 'budi_gudang', name: 'Budi Saja', role: 'gudang' }],
+    pos: [{
+      poNumber: 'JF-SYNC-01',
+      buyer: 'Joe Fresh',
+      supplier: 'r-pac',
+      style: 'JF26-K104',
+      color: 'Navy Stripe',
+      labelType: 'Hangtag',
+      market: 'CA',
+      activeRevision: 'R1',
+      items: [{ size: 'S', upc: '058703198203', qty: 1200 }],
+      revisions: [
+        { rev: 'R1', date: '2026-11-18', status: 'Aktif', by: 'Admin' }
+      ]
+    }]
+  }, budiToken);
+  const afterStaleSync = store.getStateSnapshot();
+
+  // Users tidak boleh terhapus (akun admin damzaja tetap ada) dan revisi PO tetap 2 (tidak tertimpa tab stale)
+  assert.equal(afterStaleSync.users.some((u) => u.username === 'damzaja'), true);
+  const poCheck = afterStaleSync.pos.find((p) => p.poNumber === 'JF-SYNC-01');
+  assert.equal(poCheck.revisions.length, 2);
+});

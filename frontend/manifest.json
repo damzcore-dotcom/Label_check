@@ -1,0 +1,14 @@
+{
+  "name": "LabelCheck - Verifikasi Hangtag dan Care Label",
+  "short_name": "LabelCheck",
+  "description": "Verifikasi hangtag, price ticket, dan care label dari gudang sampai sample",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#0f172a",
+  "lang": "id",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
+

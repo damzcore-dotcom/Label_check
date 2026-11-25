@@ -1,0 +1,15 @@
+# Folder arsip referensi dokumen mentah (3.15 GB)
+docref/
+
+# File sementara SQLite WAL/SHM, folder backup, & file unggahan unit test
+storage/*.db-wal
+storage/*.db-shm
+storage/backups/
+storage/uploads/
+storage/evidence/
+
+# Node / OS temporary files
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
