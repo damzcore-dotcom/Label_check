@@ -361,9 +361,10 @@ test('UI-04 finalCheck wajib kamera: barcode & label visual sample tidak lulus t
   assert.match(wrongSize.rows[0].msg, /P-03/);
 });
 
-test('Hak akses peran Bagian Produksi (produksi) dan Petugas QC (qc) pada UI-10 & UI-11', () => {
+test('Hak akses peran Bagian Produksi (produksi), Bagian Packing (packing), dan Petugas QC (qc) pada UI-10 & UI-11', () => {
   const menu = JSON.parse(JSON.stringify(D.MENU));
   assert.ok(D.ROLES.produksi, 'Peran produksi harus terdaftar di D.ROLES');
+  assert.ok(D.ROLES.packing, 'Peran packing harus terdaftar di D.ROLES');
   assert.ok(D.ROLES.qc, 'Peran qc harus terdaftar di D.ROLES');
 
   // Bagian Produksi: bisa akses home, sr (view), po (view), production (line), qc (view), reports; tidak bisa scan atau settings
@@ -376,7 +377,21 @@ test('Hak akses peran Bagian Produksi (produksi) dan Petugas QC (qc) pada UI-10 
   assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'scan'), false);
   assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'settings'), false);
 
-  // Petugas QC: bisa scan & catat di Monitoring QC (act), hanya lihat di Produksi & Issuing
+  // Bagian Packing: bisa akses home, po (view), production (packing), qc (view), reports; tidak bisa input output jahit (line), manage target, scan QC, atau settings
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'home'), true);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'po'), true);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'production'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'packing', 'production', 'packing'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'packing', 'production', 'line'), false);
+  assert.strictEqual(R.canPerformAction(menu, 'packing', 'production', 'manage'), false);
+  assert.strictEqual(R.canPerformAction(menu, 'packing', 'production', 'issue'), false);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'qc'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'packing', 'qc', 'act'), false);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'reports'), true);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'scan'), false);
+  assert.strictEqual(R.canAccessMenu(menu, 'packing', 'settings'), false);
+
+  // Petugas QC: bisa scan & catat di Monitoring QC (act), hanya lihat di Produksi & Packing
   assert.strictEqual(R.canAccessMenu(menu, 'qc', 'qc'), true);
   assert.strictEqual(R.canPerformAction(menu, 'qc', 'qc', 'act'), true);
   assert.strictEqual(R.canPerformAction(menu, 'qc', 'production', 'issue'), false);

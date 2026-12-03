@@ -15,13 +15,14 @@
     marketing: 'Marketing',
     purchasing: 'Purchasing',
     produksi: 'Bagian Produksi',
+    packing: 'Bagian Packing',
     qc: 'Petugas QC',
     admin: 'Admin'
   };
 
   // Akses menu dan tingkat kewenangan aksi per peran (PRD 17.3 + Ekspansi Produksi & QC).
   var MENU = [
-    { id: 'home', label: 'Beranda', ui: 'UI-02', roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'] },
+    { id: 'home', label: 'Beranda', ui: 'UI-02', roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'packing', 'qc', 'admin'] },
     {
       id: 'scan', label: 'Scan Penerimaan', ui: 'UI-03',
       roles: ['gudang', 'sample', 'qc'],
@@ -54,8 +55,8 @@
   },
   {
     id: 'po', label: 'PO dan Revisi', ui: 'UI-06',
-    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
-    perms: { gudang: 'view', sample: 'view', marketing: 'activate', purchasing: 'upload', produksi: 'view', qc: 'view', admin: 'view' },
+    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'packing', 'qc', 'admin'],
+    perms: { gudang: 'view', sample: 'view', marketing: 'activate', purchasing: 'upload', produksi: 'view', packing: 'view', qc: 'view', admin: 'view' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
       { value: 'activate', label: 'Aktifkan revisi' },
@@ -65,11 +66,12 @@
   },
   {
     id: 'production', label: 'Produksi & Packing', ui: 'UI-10',
-    roles: ['gudang', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
-    perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', produksi: 'line', qc: 'view', admin: 'full' },
+    roles: ['gudang', 'marketing', 'purchasing', 'produksi', 'packing', 'qc', 'admin'],
+    perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', produksi: 'line', packing: 'packing', qc: 'view', admin: 'full' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
-      { value: 'line', label: 'Produksi (Jahit, Packing, Ganti/Retur)' },
+      { value: 'line', label: 'Produksi (Jahit, Cutting, Ganti/Retur)' },
+      { value: 'packing', label: 'Packing (Karton Ekspor & Ganti/Retur)' },
       { value: 'issue', label: 'Gudang (Keluarkan Label)' },
       { value: 'manage', label: 'Marketing (Target Ekspor & Override)' },
       { value: 'full', label: 'Semua aksi' }
@@ -77,8 +79,8 @@
   },
   {
     id: 'qc', label: 'Monitoring QC', ui: 'UI-11',
-    roles: ['produksi', 'qc', 'marketing', 'admin'],
-    perms: { produksi: 'view', qc: 'act', marketing: 'view', admin: 'full' },
+    roles: ['produksi', 'packing', 'qc', 'marketing', 'admin'],
+    perms: { produksi: 'view', packing: 'view', qc: 'act', marketing: 'view', admin: 'full' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
       { value: 'act', label: 'Scan & Catat QC' },
@@ -95,7 +97,7 @@
     ]
   },
   { id: 'settings', label: 'Pengguna dan Pengaturan', ui: 'UI-08', roles: ['admin'] },
-  { id: 'reports', label: 'Laporan dan Audit', ui: 'UI-09', roles: ['marketing', 'purchasing', 'produksi', 'qc', 'admin'] }
+  { id: 'reports', label: 'Laporan dan Audit', ui: 'UI-09', roles: ['marketing', 'purchasing', 'produksi', 'packing', 'qc', 'admin'] }
   ];
 
 var USERS = [

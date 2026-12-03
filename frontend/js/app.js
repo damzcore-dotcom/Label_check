@@ -5975,9 +5975,12 @@
     var canManageProd = canAct('production', 'manage') || role() === 'admin' || role() === 'marketing';
     var canIssue = canAct('production', 'issue') || canManageProd;
     var canLine = canAct('production', 'line') || canManageProd;
-    var canPack = canLine || canAct('qc', 'act');
+    var canPackingOnly = canAct('production', 'packing');
+    var canLabelReq = canLine || canPackingOnly;
+    var canPack = canPackingOnly || canLine || canAct('qc', 'act');
+    var canDelPack = canPackingOnly || canLine;
     var canVerifyCtn = canAct('qc', 'act') || canManageProd;
-    var pTab = state.prodDetailTab || 'plan';
+    var pTab = state.prodDetailTab || (role() === 'packing' ? 'packing' : 'plan');
 
     var startCards = unstartedJobs.length ?
       '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">🚦 Job Siap Aktivasi Produksi &amp; Packing Ekspor</h2><span class="small muted">Default memerlukan Sample Approved by Buyer · Tersedia opsi Override untuk Marketing/Admin</span></div>' +
@@ -6054,7 +6057,7 @@
               '<td><div class="row" style="gap:4px;flex-wrap:wrap">' +
                 (canVerifyCtn && c.status === 'Dipacking' ? '<button class="btn sm ok" type="button" data-act="setCartonStatus" data-arg="' + esc(c.id + '|QC Lulus') + '">✓ QC Lulus</button>' : '') +
                 (canManageProd && c.status !== 'Siap Ekspor' ? '<button class="btn sm primary" type="button" data-act="setCartonStatus" data-arg="' + esc(c.id + '|Siap Ekspor') + '">✈ Siap Ekspor</button>' : '') +
-                (canLine ? '<button class="btn sm" type="button" data-act="delExportCarton" data-arg="' + esc(c.id) + '" title="Hapus karton">✕</button>' : '') +
+                (canDelPack ? '<button class="btn sm" type="button" data-act="delExportCarton" data-arg="' + esc(c.id) + '" title="Hapus karton">✕</button>' : '') +
               '</div></td></tr>';
           }).join('') : '<tr><td colspan="8" class="muted">Belum ada karton ekspor dicatat. Klik <strong>+ Catat Packing Karton Ekspor</strong> untuk mulai mencatat hasil packing.</td></tr>') +
           '</tbody></table></div>';
@@ -6063,7 +6066,7 @@
           '<h3 style="margin:0">📊 Saldo Stok Label Gudang per VPO &amp; Ukuran (Titik 5)</h3>' +
           '<div class="row" style="gap:6px;flex-wrap:wrap">' +
             (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' : '') +
-            (canLine ? '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
+            (canLabelReq ? '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line / Packing</button>' +
               '<button class="btn sm" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|RETURN_LEFTOVER') + '">↩ Retur Sisa</button>' : '') +
           '</div></div>' +
           '<div class="table-wrap mb"><table class="wide-table"><thead><tr><th>VPO &amp; Jenis Label</th><th>Warna · Ukuran</th><th>UPC</th><th>Order PO</th><th>Sample (+RPL)</th><th>Keluar Line</th><th>Scrap Line</th><th>Retur</th><th>Sisa Stok</th></tr></thead><tbody>' +

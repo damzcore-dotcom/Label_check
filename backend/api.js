@@ -286,16 +286,17 @@ function createApiHandler(customDbPath) {
         const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
         if (caller) {
           const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
             || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
             || R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
             || caller.role === 'admin';
           if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Produksi, QC, Marketing, atau Admin yang dapat mencatat karton packing ekspor.' });
+            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Packing, Produksi, QC, Marketing, atau Admin yang dapat mencatat karton packing ekspor.' });
           }
         }
         const result = store.recordExportCarton(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+          byUser: body.byUser || (caller && caller.name) || 'Packing'
         }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
@@ -323,7 +324,8 @@ function createApiHandler(customDbPath) {
         const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
         if (caller) {
           const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
             || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
             || caller.role === 'admin';
           if (!okRole) {
@@ -331,7 +333,7 @@ function createApiHandler(customDbPath) {
           }
         }
         const result = store.deleteExportCarton(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+          byUser: body.byUser || (caller && caller.name) || 'Packing'
         }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }

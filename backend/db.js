@@ -532,7 +532,7 @@ function createDbInstance(customDbPath, opts) {
       'INSERT OR IGNORE INTO access_matrix (sort_order, menu_id, label, ui, roles_json, perms_json, perm_options_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
     const updMat = db.prepare(
-      'UPDATE access_matrix SET roles_json = ?, perms_json = ?, perm_options_json = ? WHERE menu_id = ?'
+      'UPDATE access_matrix SET label = ?, roles_json = ?, perms_json = ?, perm_options_json = ? WHERE menu_id = ?'
     );
     D.MENU.forEach((m, idx) => {
       if (!existingMap[m.id]) {
@@ -547,20 +547,22 @@ function createDbInstance(customDbPath, opts) {
         );
         return;
       }
-      // Migrasi otomatis role baru 'produksi' dan permOptions terbaru pada DB eksisting tanpa menghapus kustomisasi role lain
+      // Migrasi otomatis role baru ('produksi', 'packing') dan permOptions terbaru pada DB eksisting tanpa menghapus kustomisasi role lain
       const row = existingMap[m.id];
       const curRoles = JSON.parse(row.roles_json || '[]');
       const curPerms = JSON.parse(row.perms_json || '{}');
       let changed = false;
-      if ((m.roles || []).includes('produksi') && !curRoles.includes('produksi') && curPerms.produksi === undefined) {
-        curRoles.push('produksi');
-        if (m.perms && m.perms.produksi) curPerms.produksi = m.perms.produksi;
-        changed = true;
-      }
+      ['produksi', 'packing'].forEach((newRole) => {
+        if ((m.roles || []).includes(newRole) && !curRoles.includes(newRole) && curPerms[newRole] === undefined) {
+          curRoles.push(newRole);
+          if (m.perms && m.perms[newRole]) curPerms[newRole] = m.perms[newRole];
+          changed = true;
+        }
+      });
       const nextOptsJson = JSON.stringify(m.permOptions || []);
       if (row.perm_options_json !== nextOptsJson) changed = true;
       if (changed) {
-        updMat.run(JSON.stringify(curRoles), JSON.stringify(curPerms), nextOptsJson, m.id);
+        updMat.run(m.label, JSON.stringify(curRoles), JSON.stringify(curPerms), nextOptsJson, m.id);
       }
     });
   }
