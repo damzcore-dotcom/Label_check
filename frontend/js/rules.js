@@ -347,6 +347,7 @@
     }
     if (viewId === 'production') {
       if (role === 'gudang') return 'issue';
+      if (role === 'produksi') return 'line';
       if (role === 'marketing') return 'manage';
       if (role === 'admin') return 'full';
       return 'view';

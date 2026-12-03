@@ -113,16 +113,32 @@
     };
   }
 
+  function buildLightUiPrefs() {
+    return {
+      light: true,
+      userUsername: state.user ? state.user.username : null,
+      view: state.view,
+      selectedSr: state.selectedSr,
+      prodSelected: state.prodSelected,
+      poTab: state.poTab,
+      docTab: state.docTab,
+      blueprintDoc: state.blueprintDoc,
+      lastActivity: state.lastActivity
+    };
+  }
+
   function saveLocalState() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildStatePayload()));
+      // Saat server SQLite aktif, simpan hanya preferensi UI (< 300 byte) agar localStorage HP/Tablet tidak berat & tidak menimbun data sensitif
+      var dataToSave = state.backendOnline ? buildLightUiPrefs() : buildStatePayload();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(dataToSave));
     } catch (e) { /* abaikan jika storage penuh / mode privat */ }
   }
 
   function saveState() {
     var payload = buildStatePayload();
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.backendOnline ? buildLightUiPrefs() : payload));
     } catch (e) { /* abaikan jika storage penuh / mode privat */ }
 
     if (state.backendOnline && !isHydrating && state.user) {
@@ -159,8 +175,12 @@
 
   function saveOutboxQueue(q) {
     try {
-      localStorage.setItem(OUTBOX_KEY, JSON.stringify(q));
-    } catch (e) {}
+      // Batasi antrean offline maks 10 item agar penyimpanan HP tidak penuh
+      var trimmed = Array.isArray(q) ? q.slice(-10) : [];
+      localStorage.setItem(OUTBOX_KEY, JSON.stringify(trimmed));
+    } catch (e) {
+      toast('Penyimpanan sementara HP hampir penuh. Hubungkan ke Wi-Fi agar antrean offline terkirim ke server.');
+    }
   }
 
   function addToOutbox(type, endpoint, payload, label) {
@@ -285,6 +305,7 @@
       }
       if (snap.user) {
         state.user = snap.user;
+        connectLiveEvents();
       }
     } finally {
       isHydrating = false;
@@ -312,8 +333,16 @@
   // Real-Time Multi-User Sync via Server-Sent Events (SSE)
   var sseSource = null;
   var sseRefreshTimer = null;
+  function disconnectLiveEvents() {
+    if (sseSource) {
+      try { sseSource.close(); } catch (e) {}
+      sseSource = null;
+    }
+    state.liveConnected = false;
+  }
   function connectLiveEvents() {
     if (location.protocol === 'file:' || typeof window.EventSource !== 'function') return;
+    if (!state.user) return;
     if (sseSource) return;
     try {
       sseSource = new window.EventSource('/api/events');
@@ -549,6 +578,7 @@
           state.user = res.user;
           if (!can(state.view)) state.view = 'home';
           state.lastActivity = Date.now();
+          connectLiveEvents();
           render();
         })
         .catch(function () {
@@ -582,6 +612,7 @@
     stopCamera();
     stopFinalCamera();
     stopQcCamera();
+    disconnectLiveEvents();
     var uname = state.user ? state.user.name : '';
     if (state.backendOnline) {
       fetch('/api/auth/logout', {
@@ -596,7 +627,9 @@
     state.user = null;
     state.scan = null;
     state.final = null;
-    saveLocalState();
+    if (state.qcCtx) state.qcCtx.lastResult = null;
+    // Bersihkan jejak data di localStorage HP/PC saat logout agar ringan & aman (MB-11)
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
     render();
     if (msg) toast(msg);
   }
@@ -1859,7 +1892,6 @@
         visualOk: next.visualOk,
         photoOk: true,
         evidenceDataUrl: opts.evidenceDataUrl || '',
-        thumbUrl: next.thumbUrl,
         sizeNote: next.sizeNote,
         source: next.source,
         inspectorName: next.inspectorName
@@ -2213,7 +2245,7 @@
 
           (s.thumbUrl ?
             '<div class="final-photo-preview mt">' +
-            '<img src="' + s.thumbUrl + '" alt="Bukti kamera ' + esc(lbl) + '" class="final-photo-thumb">' +
+            '<img src="' + s.thumbUrl + '" loading="lazy" alt="Bukti kamera ' + esc(lbl) + '" class="final-photo-thumb">' +
             '<div class="small muted">Foto baju + ' + esc(lbl) + '<br>' + esc(s.photoAt || '') + (s.upc ? '<br>UPC terbaca: <code>' + esc(s.upc) + '</code>' : '') + '</div>' +
             '</div>'
           : '') +
@@ -4758,9 +4790,11 @@
         '<button class="btn sm" type="button" data-act="resetMatrix">Kembalikan ke Standar PRD 17.3</button>' +
         '</div></div>' +
         '<div id="matrixNotice" class="mb"></div>' +
-        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Menu / Layar</th><th>Petugas Gudang</th><th>Petugas Sample</th><th>Marketing</th><th>Purchasing</th><th>QC</th><th>Admin</th></tr></thead><tbody>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Menu / Layar</th>' +
+        Object.keys(D.ROLES).map(function (rk) { return '<th>' + esc(D.ROLES[rk]) + '</th>'; }).join('') +
+        '</tr></thead><tbody>' +
         state.menu.map(function (m) {
-          var roles = ['gudang', 'sample', 'marketing', 'purchasing', 'qc', 'admin'];
+          var roles = Object.keys(D.ROLES);
           var dispLabel = m.id === 'dashboard' ? 'Beranda · Panel Keputusan & Mutu' : m.label;
           return '<tr><td><strong>' + esc(dispLabel) + '</strong> <span class="tag small">(' + m.ui + ')</span></td>' +
             roles.map(function (r) {
@@ -4910,7 +4944,7 @@
           if (m.id === 'settings') {
             m.roles = ['admin'];
           } else if (m.id === 'home') {
-            m.roles = ['gudang', 'sample', 'marketing', 'purchasing', 'qc', 'admin'];
+            m.roles = Object.keys(D.ROLES);
           } else {
             m.roles = checkedMap[m.id] || [];
             if (permMap[m.id]) {
@@ -5247,6 +5281,7 @@
     var activeProd = prods.filter(function (p) { return p.id === state.prodSelected; })[0] || null;
     var canManageProd = canAct('production', 'manage') || role() === 'admin' || role() === 'marketing';
     var canIssue = canAct('production', 'issue') || canManageProd;
+    var canLine = canAct('production', 'line') || canIssue;
 
     var startCards = unstartedJobs.length ?
       '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">🚦 Job Siap Aktivasi Produksi Massal</h2><span class="small muted">Default memerlukan Sample Approved by Buyer · Tersedia opsi Override untuk Marketing/Admin</span></div>' +
@@ -5282,8 +5317,8 @@
         '<div class="small muted">Style <strong>' + esc(activeProd.style) + '</strong> · Target ' + Number(activeProd.targetQty || 0).toLocaleString('id-ID') + ' pcs · ' +
         (activeProd.approvedSrId ? '<span class="badge ok">✓ Ref. ' + esc(activeProd.approvedSrId) + ' Approved</span>' : '<span class="badge warn">⚠ Override: ' + esc(activeProd.overrideNote) + '</span>') + '</div></div>' +
         '<div class="row" style="gap:6px;flex-wrap:wrap">' +
-        (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' +
-          '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
+        (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' : '') +
+        (canLine ? '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
           '<button class="btn sm" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|RETURN_LEFTOVER') + '">↩ Retur Sisa</button>' : '') +
         (can('qc') ? '<button class="btn sm ok" data-act="openQcForProd" data-arg="' + esc(activeProd.id) + '">🔍 Buka Pos QC →</button>' : '') +
         '</div></div>' +

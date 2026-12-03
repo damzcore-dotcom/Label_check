@@ -361,6 +361,27 @@ test('UI-04 finalCheck wajib kamera: barcode & label visual sample tidak lulus t
   assert.match(wrongSize.rows[0].msg, /P-03/);
 });
 
+test('Hak akses peran Bagian Produksi (produksi) dan Petugas QC (qc) pada UI-10 & UI-11', () => {
+  const menu = JSON.parse(JSON.stringify(D.MENU));
+  assert.ok(D.ROLES.produksi, 'Peran produksi harus terdaftar di D.ROLES');
+  assert.ok(D.ROLES.qc, 'Peran qc harus terdaftar di D.ROLES');
+
+  // Bagian Produksi: bisa akses home, sr (view), po (view), production (line), qc (view), reports; tidak bisa scan atau settings
+  assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'home'), true);
+  assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'production'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'produksi', 'production', 'line'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'produksi', 'production', 'issue'), false);
+  assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'qc'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'produksi', 'qc', 'act'), false, 'Produksi hanya Lihat di Monitoring QC');
+  assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'scan'), false);
+  assert.strictEqual(R.canAccessMenu(menu, 'produksi', 'settings'), false);
+
+  // Petugas QC: bisa scan & catat di Monitoring QC (act), hanya lihat di Produksi & Issuing
+  assert.strictEqual(R.canAccessMenu(menu, 'qc', 'qc'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'qc', 'qc', 'act'), true);
+  assert.strictEqual(R.canPerformAction(menu, 'qc', 'production', 'issue'), false);
+});
+
 
 
 

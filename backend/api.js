@@ -5,6 +5,7 @@
 'use strict';
 
 const { createDbInstance } = require('./db.js');
+const R = require('../frontend/js/rules.js');
 
 function createApiHandler(customDbPath) {
   const sseClients = new Set();
@@ -230,6 +231,13 @@ function createApiHandler(customDbPath) {
 
       if (req.method === 'POST' && urlPath === '/api/qc/scan') {
         const body = await readJsonBody(req);
+        if (sessionToken) {
+          const caller = store.getSessionUser(sessionToken);
+          const snap = store.getStateSnapshot();
+          if (caller && !R.canPerformAction(snap.menu, caller.role, 'qc', 'act')) {
+            return sendJson(res, 403, { ok: false, error: 'Peran Anda hanya memiliki izin Lihat Saja pada Monitoring QC.' });
+          }
+        }
         const result = store.recordQcScan(body);
         return sendJson(res, result.ok ? 200 : 400, result);
       }

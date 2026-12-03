@@ -453,15 +453,32 @@ function createDbInstance(customDbPath, opts) {
     }
     cleanupDummyDataKeepUsers();
     ensureDefaultMenuEntries();
+    cleanupExpiredSessions();
+  }
+
+  function cleanupExpiredSessions() {
+    try {
+      const setRow = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('main');
+      const settings = Object.assign({}, D.SETTINGS, setRow ? JSON.parse(setRow.value_json) : {});
+      const maxIdleMs = Math.max(5, Number(settings.sessionMinutes) || 30) * 60000;
+      const cutoff = Date.now() - maxIdleMs;
+      db.prepare('DELETE FROM sessions WHERE last_active < ?').run(cutoff);
+    } catch (e) {}
   }
 
   function ensureDefaultMenuEntries() {
-    const existingIds = new Set(db.prepare('SELECT menu_id FROM access_matrix').all().map((r) => r.menu_id));
+    const existingMap = {};
+    db.prepare('SELECT menu_id, roles_json, perms_json, perm_options_json FROM access_matrix').all().forEach((r) => {
+      existingMap[r.menu_id] = r;
+    });
     const insMat = db.prepare(
       'INSERT OR IGNORE INTO access_matrix (sort_order, menu_id, label, ui, roles_json, perms_json, perm_options_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
+    const updMat = db.prepare(
+      'UPDATE access_matrix SET roles_json = ?, perms_json = ?, perm_options_json = ? WHERE menu_id = ?'
+    );
     D.MENU.forEach((m, idx) => {
-      if (!existingIds.has(m.id)) {
+      if (!existingMap[m.id]) {
         insMat.run(
           idx,
           m.id,
@@ -471,6 +488,22 @@ function createDbInstance(customDbPath, opts) {
           JSON.stringify(m.perms || {}),
           JSON.stringify(m.permOptions || [])
         );
+        return;
+      }
+      // Migrasi otomatis role baru 'produksi' dan permOptions terbaru pada DB eksisting tanpa menghapus kustomisasi role lain
+      const row = existingMap[m.id];
+      const curRoles = JSON.parse(row.roles_json || '[]');
+      const curPerms = JSON.parse(row.perms_json || '{}');
+      let changed = false;
+      if ((m.roles || []).includes('produksi') && !curRoles.includes('produksi') && curPerms.produksi === undefined) {
+        curRoles.push('produksi');
+        if (m.perms && m.perms.produksi) curPerms.produksi = m.perms.produksi;
+        changed = true;
+      }
+      const nextOptsJson = JSON.stringify(m.permOptions || []);
+      if (row.perm_options_json !== nextOptsJson) changed = true;
+      if (changed) {
+        updMat.run(JSON.stringify(curRoles), JSON.stringify(curPerms), nextOptsJson, m.id);
       }
     });
   }
@@ -640,7 +673,7 @@ function createDbInstance(customDbPath, opts) {
           file: rv.file,
           fileHash: rv.fileHash,
           diff: JSON.parse(rv.diff_json || '[]'),
-          items: JSON.parse(rv.items_json || '[]'),
+          items: rv.status === 'Menunggu aktivasi' ? JSON.parse(rv.items_json || '[]') : [],
           validation: JSON.parse(rv.validation_json || '{}')
         }));
       const pls = packingLists.filter((pl) => pl.poNumber === p.po_number);
@@ -911,6 +944,12 @@ function createDbInstance(customDbPath, opts) {
       db.prepare('UPDATE devices SET last_active = ? WHERE id = ?').run(nowStr(), devCheck.device.id);
     }
 
+    // Bersihkan sesi kedaluwarsa & sesi lama duplikat pada perangkat yang sama agar tabel sessions tetap ramping
+    cleanupExpiredSessions();
+    if (deviceToken) {
+      db.prepare('DELETE FROM sessions WHERE username = ? AND device_token = ?').run(row.username, deviceToken);
+    }
+
     const token = crypto.randomBytes(24).toString('hex');
     db.prepare('INSERT INTO sessions (token, username, device_token, created_at, last_active) VALUES (?, ?, ?, ?, ?)').run(
       token,
@@ -1111,8 +1150,15 @@ function createDbInstance(customDbPath, opts) {
               it.cartonNo || null
             );
           });
+          const prevRevItems = {};
+          db.prepare('SELECT rev, items_json FROM po_revisions WHERE po_number = ?').all(p.poNumber).forEach((pr) => {
+            prevRevItems[pr.rev] = pr.items_json;
+          });
           delRevs.run(p.poNumber);
           (p.revisions || []).forEach((rv) => {
+            const rvItemsJson = (Array.isArray(rv.items) && rv.items.length)
+              ? JSON.stringify(rv.items)
+              : (prevRevItems[rv.rev] || JSON.stringify(p.items || []));
             insRev.run(
               p.poNumber,
               rv.rev,
@@ -1122,7 +1168,7 @@ function createDbInstance(customDbPath, opts) {
               rv.file || null,
               rv.fileHash || null,
               JSON.stringify(rv.diff || []),
-              JSON.stringify(rv.items || p.items || []),
+              rvItemsJson,
               JSON.stringify(rv.validation || { valid: true, errors: [], warnings: [] })
             );
           });
@@ -1884,7 +1930,9 @@ function createDbInstance(customDbPath, opts) {
     const nextManual = manual !== undefined ? (manual ? 1 : 0) : ((prev && prev.manual) || 0);
     const nextVisual = visualOk !== undefined ? (visualOk ? 1 : 0) : ((prev && prev.visual_ok) || 0);
     const nextPhotoOk = (photoOk || !!photoPath || (prev && prev.photo_ok)) ? 1 : 0;
-    const nextThumb = thumbUrl || (prev && prev.thumb_url) || (photoPath ? ('/' + photoPath) : '');
+    // Jangan simpan base64 di kolom thumb_url SQLite agar payload bootstrap tetap ringan untuk HP/Tablet
+    const cleanPrevThumb = (prev && prev.thumb_url && prev.thumb_url.indexOf('data:') !== 0) ? prev.thumb_url : '';
+    const nextThumb = photoPath ? ('/' + photoPath) : cleanPrevThumb;
     const nextSizeNote = sizeNote !== undefined ? String(sizeNote || '') : ((prev && prev.size_note) || '');
     const nextSource = source || (prev && prev.source) || 'kamera';
     const who = String(inspectorName || 'Petugas Sample').trim();

@@ -14,13 +14,14 @@
     sample: 'Petugas Sample',
     marketing: 'Marketing',
     purchasing: 'Purchasing',
-    qc: 'QC / Merchandiser',
+    produksi: 'Bagian Produksi',
+    qc: 'Petugas QC',
     admin: 'Admin'
   };
 
-  // Akses menu dan tingkat kewenangan aksi per peran (PRD 17.3).
+  // Akses menu dan tingkat kewenangan aksi per peran (PRD 17.3 + Ekspansi Produksi & QC).
   var MENU = [
-    { id: 'home', label: 'Beranda', ui: 'UI-02', roles: ['gudang', 'sample', 'marketing', 'purchasing', 'qc', 'admin'] },
+    { id: 'home', label: 'Beranda', ui: 'UI-02', roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'] },
     {
       id: 'scan', label: 'Scan Penerimaan', ui: 'UI-03',
       roles: ['gudang', 'sample', 'qc'],
@@ -41,8 +42,8 @@
   },
   {
     id: 'sr', label: 'Sample Request', ui: 'UI-05',
-    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'qc', 'admin'],
-    perms: { gudang: 'release', sample: 'sample', marketing: 'marketing', purchasing: 'view', qc: 'view', admin: 'view' },
+    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
+    perms: { gudang: 'release', sample: 'sample', marketing: 'marketing', purchasing: 'view', produksi: 'view', qc: 'view', admin: 'view' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
       { value: 'release', label: 'Keluarkan label' },
@@ -53,8 +54,8 @@
   },
   {
     id: 'po', label: 'PO dan Revisi', ui: 'UI-06',
-    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'qc', 'admin'],
-    perms: { gudang: 'view', sample: 'view', marketing: 'activate', purchasing: 'upload', qc: 'view', admin: 'view' },
+    roles: ['gudang', 'sample', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
+    perms: { gudang: 'view', sample: 'view', marketing: 'activate', purchasing: 'upload', produksi: 'view', qc: 'view', admin: 'view' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
       { value: 'activate', label: 'Aktifkan revisi' },
@@ -64,19 +65,20 @@
   },
   {
     id: 'production', label: 'Produksi & Issuing', ui: 'UI-10',
-    roles: ['gudang', 'marketing', 'purchasing', 'qc', 'admin'],
-    perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', qc: 'view', admin: 'full' },
+    roles: ['gudang', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
+    perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', produksi: 'line', qc: 'view', admin: 'full' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
-      { value: 'issue', label: 'Keluarkan Label' },
+      { value: 'line', label: 'Produksi (Ganti/Retur)' },
+      { value: 'issue', label: 'Gudang (Keluarkan)' },
       { value: 'manage', label: 'Kelola & Override' },
       { value: 'full', label: 'Semua aksi' }
     ]
   },
   {
     id: 'qc', label: 'Monitoring QC', ui: 'UI-11',
-    roles: ['qc', 'marketing', 'admin'],
-    perms: { qc: 'act', marketing: 'view', admin: 'full' },
+    roles: ['produksi', 'qc', 'marketing', 'admin'],
+    perms: { produksi: 'view', qc: 'act', marketing: 'view', admin: 'full' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
       { value: 'act', label: 'Scan & Catat QC' },
@@ -93,7 +95,7 @@
     ]
   },
   { id: 'settings', label: 'Pengguna dan Pengaturan', ui: 'UI-08', roles: ['admin'] },
-  { id: 'reports', label: 'Laporan dan Audit', ui: 'UI-09', roles: ['marketing', 'purchasing', 'qc', 'admin'] }
+  { id: 'reports', label: 'Laporan dan Audit', ui: 'UI-09', roles: ['marketing', 'purchasing', 'produksi', 'qc', 'admin'] }
   ];
 
 var USERS = [

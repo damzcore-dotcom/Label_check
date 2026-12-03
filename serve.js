@@ -89,12 +89,22 @@ var server = http.createServer(function (req, res) {
   if (file.indexOf(ROOT) !== 0) { res.writeHead(403); return res.end('Forbidden'); }
   fs.readFile(file, function (err, data) {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Tidak ditemukan: ' + urlPath); }
-    res.writeHead(200, {
-      'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
-      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-      'Pragma': 'no-cache',
-      'Expires': '0'
-    });
+    var ext = path.extname(file).toLowerCase();
+    var isVersionedAsset = query.indexOf('v=') !== -1 && (ext === '.js' || ext === '.css');
+    var isImmutableMedia = (urlPath.indexOf('/storage/evidence/') === 0 || urlPath.indexOf('/storage/shipments/') === 0 || urlPath.indexOf('/icons/') === 0) &&
+      (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp' || ext === '.svg' || ext === '.ico');
+    var headers = {
+      'Content-Type': TYPES[ext] || 'application/octet-stream'
+    };
+    if (isVersionedAsset || isImmutableMedia) {
+      // Cache ringan 24 jam di HP/Tablet untuk aset berversi (?v=xx) & foto bukti agar tidak unduh ulang terus-menerus
+      headers['Cache-Control'] = 'private, max-age=86400';
+    } else {
+      headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0';
+      headers['Pragma'] = 'no-cache';
+      headers['Expires'] = '0';
+    }
+    res.writeHead(200, headers);
     res.end(data);
   });
 });
