@@ -51,18 +51,40 @@ function todayStr() {
 function createDbInstance(customDbPath, opts) {
   ensureDirs();
   const dbPath = customDbPath || path.join(STORAGE_DIR, 'labelcheck.db');
+  const walFile = dbPath + '-wal';
+  const shmFile = dbPath + '-shm';
   let db = new DatabaseSync(dbPath);
-  // Proteksi otomatis terhadap file -wal/-shm yatim yang tertinggal setelah git pull menimpa file .db
+  // Proteksi otomatis terhadap file -wal/-shm yatim atau DB rusak pasca git pull
+  const checkDbHealth = (conn) => {
+    const qc = conn.prepare('PRAGMA quick_check(1)').get();
+    const val = qc ? Object.values(qc)[0] : '';
+    if (String(val).toLowerCase() !== 'ok') {
+      throw new Error('database disk image is malformed (' + val + ')');
+    }
+  };
   try {
-    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+    checkDbHealth(db);
   } catch (initErr) {
-    const walFile = dbPath + '-wal';
-    const shmFile = dbPath + '-shm';
-    if (/malformed|corrupt/i.test(String(initErr && initErr.message)) && (fs.existsSync(walFile) || fs.existsSync(shmFile))) {
+    if (/malformed|corrupt/i.test(String(initErr && initErr.message))) {
       try { db.close(); } catch (_) {}
+      // Tahap 1: bersihkan file -wal/-shm yatim lalu coba buka lagi
       try { if (fs.existsSync(walFile)) fs.unlinkSync(walFile); } catch (_) {}
       try { if (fs.existsSync(shmFile)) fs.unlinkSync(shmFile); } catch (_) {}
       db = new DatabaseSync(dbPath);
+      try {
+        checkDbHealth(db);
+      } catch (stillBad) {
+        // Tahap 2: jika berkas .db sendiri sudah korup, karantina ke backups lalu pulihkan bersih
+        try { db.close(); } catch (_) {}
+        const bdir = path.join(STORAGE_DIR, 'backups');
+        if (!fs.existsSync(bdir)) fs.mkdirSync(bdir, { recursive: true });
+        try {
+          if (fs.existsSync(dbPath)) {
+            fs.renameSync(dbPath, path.join(bdir, 'corrupt_' + Date.now() + '.db'));
+          }
+        } catch (_) {}
+        db = new DatabaseSync(dbPath);
+      }
     } else {
       throw initErr;
     }
