@@ -1116,8 +1116,189 @@ tr.row-highlight td {
   .po-filter-row select:last-child { grid-column: 1 / -1; }
 }
 
+/* Report Filter & Print Header/Footer */
+.report-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px;
+}
+.report-filter-bar input,
+.report-filter-bar select {
+  width: auto;
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 0.85rem;
+}
+.report-filter-bar input[type="date"] {
+  min-width: 138px;
+}
+.report-btn-group {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.print-only-header,
+.print-only-footer {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .report-filter-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .report-filter-bar input[type="text"] {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+  }
+  .report-filter-bar select,
+  .report-filter-bar input[type="date"] {
+    width: 100%;
+    min-width: 0;
+  }
+  .report-filter-bar .report-btn-group {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+  .report-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+
 @media print {
-  .sidebar, .mobile-bar, .bottom-nav { display: none !important; }
-  .shell { padding-left: 0 !important; }
+  @page {
+    size: A4 landscape;
+    margin: 10mm;
+  }
+  body {
+    background: #fff !important;
+    color: #0f172a !important;
+    font-size: 9.5pt;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .sidebar,
+  .mobile-bar,
+  .bottom-nav,
+  .tabs,
+  .no-print,
+  .toast,
+  .modal-bg,
+  .topbar {
+    display: none !important;
+  }
+  .shell {
+    padding-left: 0 !important;
+    display: block !important;
+  }
+  .main {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+  .print-only-header {
+    display: block !important;
+    border-bottom: 2px solid #0f172a;
+    padding-bottom: 8px;
+    margin-bottom: 12px;
+  }
+  .print-head-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px;
+  }
+  .print-brand {
+    font-size: 8.5pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #334155;
+  }
+  .print-title {
+    margin: 2px 0 0;
+    font-size: 13.5pt;
+    font-weight: 800;
+    color: #0f172a;
+  }
+  .print-meta {
+    text-align: right;
+    font-size: 8.2pt;
+    line-height: 1.4;
+    color: #334155;
+  }
+  .report-kpi-grid {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+    margin-bottom: 10px !important;
+  }
+  .kpi-card {
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+    padding: 8px 10px !important;
+    page-break-inside: avoid;
+  }
+  .kpi-card-val {
+    font-size: 12pt !important;
+  }
+  .card {
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+    padding: 10px 12px !important;
+    margin-bottom: 10px !important;
+  }
+  .table-wrap {
+    overflow: visible !important;
+  }
+  .wide-table,
+  table {
+    min-width: 0 !important;
+    width: 100% !important;
+    font-size: 8.5pt !important;
+    border-collapse: collapse !important;
+  }
+  th, td {
+    padding: 5px 6px !important;
+    border-bottom: 1px solid #cbd5e1 !important;
+    word-break: break-word;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr {
+    page-break-inside: avoid;
+  }
+  .print-only-footer {
+    display: block !important;
+    margin-top: 18px;
+    page-break-inside: avoid;
+  }
+  .print-sign-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 20px;
+    text-align: center;
+  }
+  .print-sign-role {
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #334155;
+  }
+  .print-sign-line {
+    height: 44px;
+    border-bottom: 1px solid #64748b;
+    margin: 0 18px 4px;
+  }
+  .print-sign-name {
+    font-size: 8.5pt;
+    color: #0f172a;
+  }
 }
 

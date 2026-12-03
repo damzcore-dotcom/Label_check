@@ -66,7 +66,12 @@
     poHighlight: [],
     docTab: 'memory',
     blueprintDoc: 'blueprint',
-    reportFilter: { q: '', decision: '' },
+    reportFilter: {
+      q: '', buyer: '', decision: '', dateFrom: '', dateTo: '',
+      srQ: '', srBuyer: '', srStatus: '',
+      prodQ: '', qcStation: '', qcResult: '',
+      auditQ: '', auditUser: ''
+    },
     lastActivity: Date.now()
   };
 
@@ -4970,138 +4975,622 @@
   }
 
   // ------------------------------------------------------------------ UI-09 Laporan dan audit
+  function ensureReportFilter() {
+    var d = {
+      q: '', buyer: '', decision: '', dateFrom: '', dateTo: '',
+      srQ: '', srBuyer: '', srStatus: '',
+      prodQ: '', qcStation: '', qcResult: '',
+      auditQ: '', auditUser: ''
+    };
+    state.reportFilter = Object.assign(d, state.reportFilter || {});
+    return state.reportFilter;
+  }
+
+  function receiptBuyerJob(r) {
+    var po = findPo(r.poNumber);
+    return {
+      buyer: (po && po.buyer) || '-',
+      jobCode: (po && po.jobCode) || '',
+      labelType: (po && po.labelType) || ''
+    };
+  }
+
   function filteredReceipts() {
-    var f = state.reportFilter;
-    var q = f.q.toLowerCase();
-    return state.receipts.filter(function (r) {
-      var hay = (r.id + ' ' + r.poNumber + ' ' + r.style + ' ' + r.supplier + ' ' + r.date).toLowerCase();
-      return (!q || hay.indexOf(q) !== -1) && (!f.decision || r.decision === f.decision);
+    var f = ensureReportFilter();
+    var q = (f.q || '').toLowerCase();
+    return (state.receipts || []).filter(function (r) {
+      var meta = receiptBuyerJob(r);
+      var hay = (r.id + ' ' + r.poNumber + ' ' + r.style + ' ' + r.supplier + ' ' + r.date + ' ' + (r.officer || '') + ' ' + meta.buyer + ' ' + meta.jobCode + ' ' + (r.note || '')).toLowerCase();
+      var okQ = !q || hay.indexOf(q) !== -1;
+      var okDec = !f.decision || r.decision === f.decision;
+      var okBuyer = !f.buyer || meta.buyer === f.buyer;
+      var rDate = String(r.date || '').slice(0, 10);
+      var okFrom = !f.dateFrom || (rDate && rDate >= f.dateFrom);
+      var okTo = !f.dateTo || (rDate && rDate <= f.dateTo);
+      return okQ && okDec && okBuyer && okFrom && okTo;
     });
   }
 
+  function computeSupplierSummary(receiptRows) {
+    var map = {};
+    (receiptRows || []).forEach(function (r) {
+      var sup = r.supplier || 'Tanpa Supplier';
+      if (!map[sup]) {
+        map[sup] = { supplier: sup, batches: 0, terima: 0, tahan: 0, tolak: 0, pending: 0, samples: 0, failed: 0 };
+      }
+      var m = map[sup];
+      m.batches++;
+      if (r.decision === 'TERIMA') m.terima++;
+      else if (r.decision === 'TAHAN') m.tahan++;
+      else if (r.decision === 'TOLAK') m.tolak++;
+      else m.pending++;
+      m.samples += Number(r.samples) || 0;
+      m.failed += Number(r.failed) || 0;
+    });
+    return Object.keys(map).map(function (k) {
+      var m = map[k];
+      m.defectRate = m.samples > 0 ? Number(((m.failed / m.samples) * 100).toFixed(2)) : 0;
+      m.passRate = m.batches > 0 ? Number(((m.terima / m.batches) * 100).toFixed(1)) : 0;
+      return m;
+    }).sort(function (a, b) { return b.defectRate - a.defectRate || b.batches - a.batches; });
+  }
+
+  function filteredSrsReport() {
+    var f = ensureReportFilter();
+    var q = (f.srQ || '').toLowerCase();
+    return (state.srs || []).filter(function (s) {
+      var sh = s.shipment || {};
+      var fb = s.buyerFeedback || {};
+      var hay = (s.id + ' ' + (s.jobCode || '') + ' ' + s.buyer + ' ' + s.style + ' ' + s.color + ' ' + s.size + ' ' + (sh.courier || '') + ' ' + (sh.awbNumber || '') + ' ' + (fb.reviewer || '')).toLowerCase();
+      var okQ = !q || hay.indexOf(q) !== -1;
+      var okBuyer = !f.srBuyer || s.buyer === f.srBuyer;
+      var okSt = true;
+      if (f.srStatus === '__APPROVED__') okSt = fb.status === 'Approved';
+      else if (f.srStatus === '__REJECTED__') okSt = fb.status === 'Rejected';
+      else if (f.srStatus) okSt = s.status === f.srStatus;
+      return okQ && okBuyer && okSt;
+    });
+  }
+
+  function filteredReplacementsReport(srRows) {
+    var srIds = {};
+    (srRows || []).forEach(function (s) { srIds[s.id] = true; });
+    return (state.srReplacements || []).filter(function (r) { return !!srIds[r.srId]; });
+  }
+
+  function filteredProdOrdersReport() {
+    var f = ensureReportFilter();
+    var q = (f.prodQ || '').toLowerCase();
+    return (state.productionOrders || []).filter(function (pr) {
+      if (!q) return true;
+      var hay = (pr.id + ' ' + pr.jobCode + ' ' + pr.buyer + ' ' + pr.style + ' ' + pr.status + ' ' + (pr.approvedSrId || '') + ' ' + (pr.overrideNote || '')).toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+
+  function filteredIssuancesReport() {
+    var f = ensureReportFilter();
+    var q = (f.prodQ || '').toLowerCase();
+    return (state.labelIssuances || []).filter(function (li) {
+      if (!q) return true;
+      var hay = (li.id + ' ' + li.prodId + ' ' + li.jobCode + ' ' + li.poNumber + ' ' + li.lineName + ' ' + li.issueType + ' ' + li.color + ' ' + li.size + ' ' + (li.scannedUpc || '') + ' ' + li.issuedBy + ' ' + (li.receivedBy || '')).toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+
+  function filteredQcScansReport() {
+    var f = ensureReportFilter();
+    var q = (f.prodQ || '').toLowerCase();
+    return (state.qcScans || []).filter(function (qc) {
+      var hay = (qc.id + ' ' + qc.prodId + ' ' + qc.jobCode + ' ' + qc.buyer + ' ' + qc.style + ' ' + qc.station + ' ' + qc.lineName + ' ' + (qc.cartonNo || '') + ' ' + (qc.scannedCode || '') + ' ' + (qc.failReason || '') + ' ' + qc.operatorName).toLowerCase();
+      var okQ = !q || hay.indexOf(q) !== -1;
+      var okSt = !f.qcStation || qc.station === f.qcStation;
+      var okRes = !f.qcResult || qc.result === f.qcResult;
+      return okQ && okSt && okRes;
+    });
+  }
+
+  function filteredAuditReport() {
+    var f = ensureReportFilter();
+    var q = (f.auditQ || '').toLowerCase();
+    return (state.audit || []).filter(function (a) {
+      var hay = (a.at + ' ' + a.user + ' ' + a.action + ' ' + a.object).toLowerCase();
+      var okQ = !q || hay.indexOf(q) !== -1;
+      var okU = !f.auditUser || a.user === f.auditUser;
+      return okQ && okU;
+    });
+  }
+
+  function qcStationLabel(st) {
+    if (st === 'INLINE_SEWING') return 'Inline Sewing';
+    if (st === 'ENDLINE_FINISHING') return 'Endline / Finishing';
+    if (st === 'PACKING_AUDIT') return 'Packing Audit';
+    return st || '-';
+  }
+
+  function issueTypeBadge(t) {
+    if (t === 'BULK_ISSUE') return '<span class="badge ok">Issuing Awal</span>';
+    if (t === 'LINE_REPLACEMENT') return '<span class="badge warn">Penggantian / Scrap</span>';
+    if (t === 'LINE_RETURN') return '<span class="badge info">Retur Gudang</span>';
+    return '<span class="badge">' + esc(t) + '</span>';
+  }
+
+  function reportPrintHeader(title, filterSummary) {
+    var uName = state.user ? (state.user.name + ' (' + (D.ROLES[state.user.role] || state.user.role) + ')') : '-';
+    return '<div class="print-only-header">' +
+      '<div class="print-head-row">' +
+      '<div><div class="print-brand">LabelCheck · Sistem Verifikasi Hangtag &amp; Care Label</div><h1 class="print-title">' + esc(title) + '</h1></div>' +
+      '<div class="print-meta"><div><strong>Dicetak:</strong> ' + esc(now()) + '</div><div><strong>Oleh:</strong> ' + esc(uName) + '</div><div><strong>Filter:</strong> ' + esc(filterSummary || 'Semua Data') + '</div></div>' +
+      '</div></div>';
+  }
+
+  function reportPrintFooter() {
+    return '<div class="print-only-footer">' +
+      '<div class="print-sign-grid">' +
+      '<div class="print-sign-box"><div class="print-sign-role">Dibuat Oleh</div><div class="print-sign-line"></div><div class="print-sign-name">' + esc(state.user ? state.user.name : 'Petugas') + '</div></div>' +
+      '<div class="print-sign-box"><div class="print-sign-role">Diperiksa Oleh (Gudang / QC)</div><div class="print-sign-line"></div><div class="print-sign-name">( ………………………………… )</div></div>' +
+      '<div class="print-sign-box"><div class="print-sign-role">Disetujui Oleh (Marketing / Pimpinan)</div><div class="print-sign-line"></div><div class="print-sign-name">( ………………………………… )</div></div>' +
+      '</div></div>';
+  }
+
+  function reportKpiCard(val, lbl, sub, tone) {
+    return '<div class="kpi-card ' + (tone || 'info') + '" style="padding:14px 16px">' +
+      '<div class="kpi-card-val" style="font-size:1.55rem">' + val + '</div>' +
+      '<div class="kpi-card-lbl">' + esc(lbl) + '</div>' +
+      (sub ? '<div class="kpi-card-sub">' + esc(sub) + '</div>' : '') +
+      '</div>';
+  }
+
   function viewReports() {
+    var f = ensureReportFilter();
     var rTab = state.reportTab || 'receipts';
-    var rows = filteredReceipts();
-    var srRows = state.srs || [];
-    var prodRows = state.productionOrders || [];
-    var tabsHtml = '<div class="tabs mb">' +
+    var srAll = state.srs || [];
+    var prodAll = state.productionOrders || [];
+    var tabsHtml = '<div class="tabs mb no-print">' +
       '<button type="button" class="tab' + (rTab === 'receipts' ? ' active' : '') + '" data-act="reportTab" data-arg="receipts">📦 Penerimaan Gudang (' + state.receipts.length + ')</button>' +
-      '<button type="button" class="tab' + (rTab === 'srs' ? ' active' : '') + '" data-act="reportTab" data-arg="srs">✈️ Sample Request &amp; RWBILL (' + srRows.length + ')</button>' +
-      '<button type="button" class="tab' + (rTab === 'prodqc' ? ' active' : '') + '" data-act="reportTab" data-arg="prodqc">🏭 Produksi &amp; QC (' + prodRows.length + ')</button>' +
+      '<button type="button" class="tab' + (rTab === 'srs' ? ' active' : '') + '" data-act="reportTab" data-arg="srs">✈️ Sample &amp; RWBILL (' + srAll.length + ')</button>' +
+      '<button type="button" class="tab' + (rTab === 'prodqc' ? ' active' : '') + '" data-act="reportTab" data-arg="prodqc">🏭 Produksi &amp; QC (' + prodAll.length + ')</button>' +
       '<button type="button" class="tab' + (rTab === 'audit' ? ' active' : '') + '" data-act="reportTab" data-arg="audit">🛡 Log Audit (' + state.audit.length + ')</button>' +
       '</div>';
 
     if (rTab === 'prodqc') {
-      return tabsHtml + '<div class="card">' +
-        '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Laporan Rekonsiliasi Produksi Massal, Issuing Label, &amp; QC</h2>' +
-        '<div class="row" style="gap:6px"><button class="btn primary sm" type="button" data-act="exportProdQcCsv">Ekspor Produksi &amp; QC (CSV)</button><button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button></div></div>' +
-        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID Produksi</th><th>Job / Buyer / Style</th><th>Status</th><th>Acuan Approval</th><th>Issuing Line</th><th>Re-issue / Scrap</th><th>QC PASS</th><th>QC NG</th></tr></thead><tbody>' +
-        (prodRows.length ? prodRows.map(function (pr) {
-          var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
-          var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-          var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-          var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
-          var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
-          var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
-          return '<tr><td><strong>' + esc(pr.id) + '</strong><div class="small muted">' + esc(pr.startedAt) + '</div></td>' +
-            '<td><strong>' + esc(pr.jobCode) + '</strong> · ' + esc(pr.buyer) + '<div class="small muted">' + esc(pr.style) + ' · Target ' + Number(pr.targetQty || 0).toLocaleString('id-ID') + ' pcs</div></td>' +
-            '<td><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : (pr.status === 'QC Selesai' ? 'info' : 'warn')) + '">' + esc(pr.status) + '</span></td>' +
-            '<td class="small">' + (pr.approvedSrId ? '<span class="badge ok">✓ ' + esc(pr.approvedSrId) + '</span>' : '<span class="badge warn">Override: ' + esc(pr.overrideNote || '-') + '</span>') + '</td>' +
-            '<td><strong>' + bulkOut.toLocaleString('id-ID') + '</strong> pcs</td>' +
-            '<td>' + (scrapOut > 0 ? '<span class="badge warn">' + scrapOut.toLocaleString('id-ID') + ' pcs</span>' : '0') + '</td>' +
-            '<td><span class="badge ok">' + qPass.toLocaleString('id-ID') + '</span></td>' +
-            '<td>' + (qNg > 0 ? '<span class="badge ng">' + qNg.toLocaleString('id-ID') + '</span>' : '<span class="badge">0</span>') + '</td></tr>';
-        }).join('') : '<tr><td colspan="8" class="muted">Belum ada order produksi massal aktif.</td></tr>') + '</tbody></table></div></div>';
+      var prodRows = filteredProdOrdersReport();
+      var issRows = filteredIssuancesReport();
+      var qcRows = filteredQcScansReport();
+      var runningCount = prodRows.filter(function (p) { return p.status === 'Berjalan'; }).length;
+      var closedCount = prodRows.filter(function (p) { return p.status === 'QC Selesai' || p.status === 'Tutup / Ekspor'; }).length;
+      var totalTarget = prodRows.reduce(function (a, p) { return a + (Number(p.targetQty) || 0); }, 0);
+      var totalBulk = issRows.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var totalScrap = issRows.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var totalRetur = issRows.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var scrapRatio = totalBulk > 0 ? ((totalScrap / totalBulk) * 100).toFixed(1) : '0.0';
+      var totalPass = qcRows.filter(function (q) { return q.result === 'PASS'; }).length;
+      var totalNg = qcRows.filter(function (q) { return q.result === 'NG'; }).length;
+      var qcPassRate = qcRows.length ? ((totalPass / qcRows.length) * 100).toFixed(1) : '0.0';
+      var prodFilterSummary = [
+        f.prodQ ? ('Cari: "' + f.prodQ + '"') : '',
+        f.qcStation ? ('Pos: ' + qcStationLabel(f.qcStation)) : '',
+        f.qcResult ? ('Hasil QC: ' + f.qcResult) : ''
+      ].filter(Boolean).join(' · ') || 'Semua Produksi & QC';
+
+      return tabsHtml +
+        reportPrintHeader('Laporan Rekonsiliasi Produksi Massal, Issuing Label & QC', prodFilterSummary) +
+        '<div class="grid g4 mb report-kpi-grid">' +
+          reportKpiCard(prodRows.length, 'Order Produksi Massal', 'Berjalan: ' + runningCount + ' · Selesai/Ekspor: ' + closedCount, 'info') +
+          reportKpiCard(totalBulk.toLocaleString('id-ID') + ' pcs', 'Issuing Label ke Line', 'Target produksi: ' + totalTarget.toLocaleString('id-ID') + ' pcs', 'accent') +
+          reportKpiCard(totalScrap.toLocaleString('id-ID') + ' pcs', 'Penggantian / Scrap Line', 'Rasio scrap: ' + scrapRatio + '% · Retur: ' + totalRetur.toLocaleString('id-ID') + ' pcs', totalScrap > 0 ? 'warn' : 'ok') +
+          reportKpiCard(qcRows.length ? (qcPassRate + '%') : '-', 'QC Pass Rate (' + qcRows.length + ' scan)', 'PASS: ' + totalPass.toLocaleString('id-ID') + ' · NG: ' + totalNg.toLocaleString('id-ID'), totalNg > 0 ? 'ng' : 'ok') +
+        '</div>' +
+        '<div class="card mb">' +
+          '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Rekap Order Produksi &amp; Rekonsiliasi Label</h2>' +
+          '<div class="row no-print" style="gap:6px;flex-wrap:wrap">' +
+            '<button class="btn primary sm" type="button" data-act="exportProdSummaryCsv">Ekspor Rekap Produksi (CSV)</button>' +
+            '<button class="btn sm" type="button" data-act="exportIssuanceCsv">Ekspor Issuing (CSV)</button>' +
+            '<button class="btn sm" type="button" data-act="exportProdQcCsv">Ekspor Log QC (CSV)</button>' +
+            '<button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button>' +
+          '</div></div>' +
+          '<form id="rpProdForm" class="report-filter-bar mb no-print">' +
+            '<input type="text" id="rpProdQ" placeholder="Cari ID Produksi, Job, Buyer, Style, Line, Barcode, Operator" value="' + esc(f.prodQ) + '" style="flex:1;min-width:200px">' +
+            '<select id="rpQcSt"><option value="">Semua Pos QC</option>' +
+              ['INLINE_SEWING', 'ENDLINE_FINISHING', 'PACKING_AUDIT'].map(function (st) { return '<option value="' + st + '"' + (f.qcStation === st ? ' selected' : '') + '>' + qcStationLabel(st) + '</option>'; }).join('') +
+            '</select>' +
+            '<select id="rpQcRes"><option value="">Semua Hasil QC</option>' +
+              ['PASS', 'NG'].map(function (rs) { return '<option value="' + rs + '"' + (f.qcResult === rs ? ' selected' : '') + '>' + rs + '</option>'; }).join('') +
+            '</select>' +
+            '<div class="report-btn-group"><button class="btn primary sm" type="submit">Terapkan</button><button class="btn sm" type="button" data-act="resetReportFilter">Reset</button></div>' +
+          '</form>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID Produksi</th><th>Job / Buyer / Style</th><th>Status</th><th>Acuan Approval</th><th>Issuing Line</th><th>Scrap / Retur</th><th>QC PASS / NG</th><th class="no-print">Aksi</th></tr></thead><tbody>' +
+          (prodRows.length ? prodRows.map(function (pr) {
+            var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
+            var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+            var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+            var retIn = iss.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+            var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
+            var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
+            var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
+            var qRate = qcs.length ? ((qPass / qcs.length) * 100).toFixed(1) + '%' : '-';
+            return '<tr><td><strong>' + esc(pr.id) + '</strong><div class="small muted">' + esc(pr.startedAt) + ' · ' + esc(pr.startedBy || '-') + '</div></td>' +
+              '<td><strong>' + esc(pr.jobCode) + '</strong> · ' + esc(pr.buyer) + '<div class="small muted">' + esc(pr.style) + ' · Target ' + Number(pr.targetQty || 0).toLocaleString('id-ID') + ' pcs</div></td>' +
+              '<td><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : (pr.status === 'QC Selesai' ? 'info' : 'warn')) + '">' + esc(pr.status) + '</span></td>' +
+              '<td class="small">' + (pr.approvedSrId ? '<span class="badge ok">✓ ' + esc(pr.approvedSrId) + '</span>' : '<span class="badge warn">Override: ' + esc(pr.overrideNote || '-') + '</span>') + '</td>' +
+              '<td><strong>' + bulkOut.toLocaleString('id-ID') + '</strong> pcs</td>' +
+              '<td>' + (scrapOut > 0 ? '<span class="badge warn">Scrap ' + scrapOut.toLocaleString('id-ID') + '</span> ' : '<span class="small muted">Scrap 0</span> ') + (retIn > 0 ? '<span class="badge info">Retur ' + retIn.toLocaleString('id-ID') + '</span>' : '') + '</td>' +
+              '<td><span class="badge ok">' + qPass.toLocaleString('id-ID') + ' PASS</span> ' + (qNg > 0 ? '<span class="badge ng">' + qNg.toLocaleString('id-ID') + ' NG</span>' : '<span class="badge">0 NG</span>') + '<div class="small muted">Pass Rate: ' + qRate + '</div></td>' +
+              '<td class="no-print"><button class="btn sm" type="button" data-act="openProd" data-arg="' + esc(pr.id) + '">Buka</button></td></tr>';
+          }).join('') : '<tr><td colspan="8" class="muted">Belum ada order produksi massal yang cocok dengan filter.</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="card mb">' +
+          '<h2 style="margin-bottom:8px">Riwayat Issuing, Penggantian &amp; Retur Label Line (' + issRows.length + ')</h2>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu &amp; ID</th><th>Tipe</th><th>Job / PO</th><th>Line</th><th>Warna · Ukuran · Qty</th><th>Verifikasi Barcode</th><th>Gudang → Penerima</th></tr></thead><tbody>' +
+          (issRows.length ? issRows.slice(0, 100).map(function (li) {
+            return '<tr><td><strong>' + esc(li.id) + '</strong><div class="small muted">' + esc(li.createdAt) + '</div></td>' +
+              '<td>' + issueTypeBadge(li.issueType) + (li.reason ? '<div class="small muted">' + esc(li.reason) + '</div>' : '') + '</td>' +
+              '<td><strong>' + esc(li.jobCode) + '</strong><div class="small muted">' + esc(li.poNumber) + '</div></td>' +
+              '<td>' + esc(li.lineName) + '</td>' +
+              '<td>' + esc(li.color) + ' · <strong>' + esc(li.size) + '</strong> × <strong>' + Number(li.qty || 0).toLocaleString('id-ID') + '</strong> pcs</td>' +
+              '<td>' + (li.scannedUpc ? '<code>' + esc(li.scannedUpc) + '</code> ' : '') + (li.verifiedOk ? '<span class="badge ok">✓ Cocok</span>' : '<span class="badge warn">Visual</span>') + '</td>' +
+              '<td class="small">' + esc(li.issuedBy || '-') + ' → <strong>' + esc(li.receivedBy || '-') + '</strong></td></tr>';
+          }).join('') : '<tr><td colspan="7" class="muted">Belum ada riwayat pengeluaran atau retur label ke line produksi.</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="card">' +
+          '<h2 style="margin-bottom:8px">Log Scan QC &amp; Temuan NG (' + qcRows.length + ')</h2>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Pos QC &amp; Line</th><th>Job / Style</th><th>Barcode / Mode</th><th>Warna · Ukuran</th><th>Hasil</th><th>Catatan NG &amp; Foto</th><th>Operator QC</th></tr></thead><tbody>' +
+          (qcRows.length ? qcRows.slice(0, 150).map(function (q) {
+            return '<tr><td class="small">' + esc(q.createdAt) + '</td>' +
+              '<td><strong>' + esc(qcStationLabel(q.station)) + '</strong><div class="small muted">' + esc(q.lineName) + (q.cartonNo ? ' · Karton ' + esc(q.cartonNo) : '') + '</div></td>' +
+              '<td><strong>' + esc(q.jobCode) + '</strong><div class="small muted">' + esc(q.buyer) + ' · ' + esc(q.style) + '</div></td>' +
+              '<td>' + (q.scannedCode && q.scannedCode !== 'VISUAL' ? '<code>' + esc(q.scannedCode) + '</code>' : '<span class="badge">VISUAL</span>') + '</td>' +
+              '<td>' + esc(q.matchedColor || q.expectedColor || '-') + ' · <strong>' + esc(q.matchedSize || q.expectedSize || '-') + '</strong></td>' +
+              '<td><span class="badge ' + (q.result === 'PASS' ? 'ok' : 'ng') + '">' + esc(q.result) + '</span></td>' +
+              '<td class="small">' + (q.failReason ? '<strong>' + esc(q.failReason) + '</strong>' : '<span class="muted">-</span>') + (q.photoPath ? ' · <a href="/' + esc(q.photoPath) + '" target="_blank">📷 Foto</a>' : '') + '</td>' +
+              '<td class="small">' + esc(q.operatorName || '-') + '</td></tr>';
+          }).join('') : '<tr><td colspan="8" class="muted">Belum ada log scan QC yang sesuai dengan filter.</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        reportPrintFooter();
     }
 
     if (rTab === 'srs') {
-      return tabsHtml + '<div class="card">' +
-        '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Laporan Sample Request &amp; Bukti Kirim RWBILL</h2>' +
-        '<div class="row" style="gap:6px"><button class="btn primary sm" type="button" data-act="exportSrCsv">Ekspor Sample &amp; RWBILL (CSV)</button><button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button></div></div>' +
-        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID</th><th>Job / Style</th><th>Tahap &amp; Round</th><th>Warna · Ukuran</th><th>Status</th><th>Kurir &amp; RWBILL / AWB</th><th>Respon Buyer</th></tr></thead><tbody>' +
-        (srRows.length ? srRows.map(function (s) {
-          var sh = s.shipment || {};
-          var fb = s.buyerFeedback;
-          return '<tr><td><strong>' + esc(s.id) + '</strong><div class="small muted">Target: ' + esc(s.shipDate) + '</div></td>' +
-            '<td>' + esc(s.buyer) + '<div class="small muted">' + (s.jobCode ? '[' + esc(s.jobCode) + '] ' : '') + esc(s.style) + '</div></td>' +
-            '<td>' + esc(s.sampleType || 'PP Sample') + ' · <strong>R' + (s.submissionRound || 1) + '</strong></td>' +
-            '<td>' + esc(s.color) + ' · <strong>' + esc(s.size) + '</strong> × ' + s.qty + '</td>' +
-            '<td>' + statusBadge(s.status) + (s.decision ? ' ' + decisionBadge(s.decision) : '') + '</td>' +
-            '<td>' + (sh.awbNumber ? '<strong>' + esc(sh.courier) + '</strong><br><code>' + esc(sh.awbNumber) + '</code> (' + ((sh.documents || []).length) + ' dok)' : '<span class="muted">-</span>') + '</td>' +
-            '<td>' + (fb ? ('<span class="badge ' + (fb.status === 'Approved' ? 'ok' : 'ng') + '">' + esc(fb.status) + '</span><div class="small muted">' + esc(fb.reviewer) + '</div>') : '<span class="muted">Menunggu</span>') + '</td></tr>';
-        }).join('') : '<tr><td colspan="7" class="muted">Belum ada data Sample Request.</td></tr>') + '</tbody></table></div></div>';
+      var srRows = filteredSrsReport();
+      var rplRows = filteredReplacementsReport(srRows);
+      var srBuyers = [];
+      (state.srs || []).forEach(function (s) { if (s.buyer && srBuyers.indexOf(s.buyer) === -1) srBuyers.push(s.buyer); });
+      var totalSrQty = srRows.reduce(function (a, s) { return a + (Number(s.qty) || 0); }, 0);
+      var shippedSrs = srRows.filter(function (s) { return s.status === 'Terkirim'; });
+      var awbCount = srRows.filter(function (s) { return s.shipment && s.shipment.awbNumber; }).length;
+      var approvedCount = srRows.filter(function (s) { return s.buyerFeedback && s.buyerFeedback.status === 'Approved'; }).length;
+      var rejectedCount = srRows.filter(function (s) { return s.buyerFeedback && s.buyerFeedback.status === 'Rejected'; }).length;
+      var waitingFbCount = srRows.length - approvedCount - rejectedCount;
+      var totalRplQty = rplRows.filter(function (r) { return r.status !== 'Ditolak'; }).reduce(function (a, r) { return a + (Number(r.qtyReplace) || 0); }, 0);
+      var pendingRplCount = rplRows.filter(function (r) { return r.status === 'Diminta' || r.status === 'Dikeluarkan Gudang'; }).length;
+      var srFilterSummary = [
+        f.srQ ? ('Cari: "' + f.srQ + '"') : '',
+        f.srBuyer ? ('Buyer: ' + f.srBuyer) : '',
+        f.srStatus ? ('Status: ' + f.srStatus.replace(/__/g, '')) : ''
+      ].filter(Boolean).join(' · ') || 'Semua Sample Request';
+
+      return tabsHtml +
+        reportPrintHeader('Laporan Sample Request, Bukti Kirim RWBILL & Penggantian Label', srFilterSummary) +
+        '<div class="grid g4 mb report-kpi-grid">' +
+          reportKpiCard(srRows.length, 'Total Sample Request', 'Total order sample: ' + totalSrQty.toLocaleString('id-ID') + ' pcs', 'info') +
+          reportKpiCard(shippedSrs.length + ' / ' + srRows.length, 'Terkirim ke Buyer', awbCount + ' SR sudah memiliki RWBILL/AWB', shippedSrs.length > 0 ? 'ok' : 'accent') +
+          reportKpiCard(approvedCount + ' Approved', 'Respon Buyer', 'Rejected: ' + rejectedCount + ' · Menunggu: ' + waitingFbCount, rejectedCount > 0 ? 'warn' : 'ok') +
+          reportKpiCard(totalRplQty + ' pcs', 'Penggantian / Scrap Label', rplRows.length + ' tiket RPL' + (pendingRplCount ? ' (' + pendingRplCount + ' aktif)' : ''), totalRplQty > 0 ? 'warn' : 'ok') +
+        '</div>' +
+        '<div class="card mb">' +
+          '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Daftar Sample Request &amp; Bukti Kirim RWBILL</h2>' +
+          '<div class="row no-print" style="gap:6px;flex-wrap:wrap">' +
+            '<button class="btn primary sm" type="button" data-act="exportSrCsv">Ekspor Sample &amp; RWBILL (CSV)</button>' +
+            (rplRows.length ? '<button class="btn sm" type="button" data-act="exportRplCsv">Ekspor Penggantian (CSV)</button>' : '') +
+            '<button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button>' +
+          '</div></div>' +
+          '<form id="rpSrForm" class="report-filter-bar mb no-print">' +
+            '<input type="text" id="rpSrQ" placeholder="Cari ID SR, Job, Style, Warna, Kurir, RWBILL/AWB" value="' + esc(f.srQ) + '" style="flex:1;min-width:200px">' +
+            '<select id="rpSrBuyer"><option value="">Semua Buyer</option>' +
+              srBuyers.map(function (b) { return '<option value="' + esc(b) + '"' + (f.srBuyer === b ? ' selected' : '') + '>' + esc(b) + '</option>'; }).join('') +
+            '</select>' +
+            '<select id="rpSrStatus"><option value="">Semua Status &amp; Respon</option>' +
+              ['Diminta', 'Label dikeluarkan', 'Diterima sample', 'Sample selesai', 'Lulus periksa', 'Terkirim'].map(function (st) { return '<option value="' + st + '"' + (f.srStatus === st ? ' selected' : '') + '>' + st + '</option>'; }).join('') +
+              '<option value="__APPROVED__"' + (f.srStatus === '__APPROVED__' ? ' selected' : '') + '>✓ Buyer Approved</option>' +
+              '<option value="__REJECTED__"' + (f.srStatus === '__REJECTED__' ? ' selected' : '') + '>✕ Buyer Rejected</option>' +
+            '</select>' +
+            '<div class="report-btn-group"><button class="btn primary sm" type="submit">Terapkan</button><button class="btn sm" type="button" data-act="resetReportFilter">Reset</button></div>' +
+          '</form>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID &amp; Target</th><th>Job / Buyer / Style</th><th>Tahap &amp; Round</th><th>Warna · Ukuran · Qty</th><th>Penggantian (RPL)</th><th>Status</th><th>Kurir &amp; RWBILL / AWB</th><th>Respon Buyer</th><th class="no-print">Aksi</th></tr></thead><tbody>' +
+          (srRows.length ? srRows.map(function (s) {
+            var sh = s.shipment || {};
+            var fb = s.buyerFeedback;
+            var myRpls = (state.srReplacements || []).filter(function (r) { return r.srId === s.id && r.status !== 'Ditolak'; });
+            var rplQty = myRpls.reduce(function (a, r) { return a + (Number(r.qtyReplace) || 0); }, 0);
+            var refCount = (s.refDocs || []).length;
+            return '<tr><td><strong>' + esc(s.id) + '</strong><div class="small muted">Target: ' + esc(s.shipDate) + '</div></td>' +
+              '<td><strong>' + esc(s.buyer) + '</strong><div class="small muted">' + (s.jobCode ? '[' + esc(s.jobCode) + '] ' : '') + esc(s.style) + '</div></td>' +
+              '<td>' + esc(s.sampleType || 'PP Sample') + ' · <strong>R' + (s.submissionRound || 1) + '</strong>' + (refCount ? '<div class="small muted">📎 ' + refCount + ' dok acuan</div>' : '') + '</td>' +
+              '<td>' + esc(s.color) + ' · <strong>' + esc(s.size) + '</strong> × ' + s.qty + '</td>' +
+              '<td>' + (rplQty > 0 ? '<span class="badge warn">+' + rplQty + ' pcs (' + myRpls.length + '×)</span>' : '<span class="small muted">0</span>') + '</td>' +
+              '<td>' + statusBadge(s.status) + (s.decision ? ' ' + decisionBadge(s.decision) : '') + '</td>' +
+              '<td>' + (sh.awbNumber ? '<strong>' + esc(sh.courier) + '</strong><br><code>' + esc(sh.awbNumber) + '</code> (' + ((sh.documents || []).length) + ' dok)' : '<span class="muted">-</span>') + '</td>' +
+              '<td>' + (fb ? ('<span class="badge ' + (fb.status === 'Approved' ? 'ok' : 'ng') + '">' + esc(fb.status) + '</span><div class="small muted">' + esc(fb.reviewer) + '</div>') : '<span class="muted">Menunggu</span>') + '</td>' +
+              '<td class="no-print"><button class="btn sm" type="button" data-act="openSr" data-arg="' + esc(s.id) + '">Detail</button></td></tr>';
+          }).join('') : '<tr><td colspan="9" class="muted">Tidak ada Sample Request yang cocok dengan filter.</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="card">' +
+          '<h2 style="margin-bottom:8px">Riwayat Penggantian Label Sample / Scrap (RPL · ' + rplRows.length + ' Tiket)</h2>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID Tiket &amp; Waktu</th><th>ID Sample &amp; Style</th><th>Komponen Label &amp; Qty</th><th>Alasan Cacat &amp; Bukti Foto</th><th>Status</th><th>Riwayat Serah Terima</th></tr></thead><tbody>' +
+          (rplRows.length ? rplRows.map(function (r) {
+            var srObj = findSr(r.srId);
+            var stCls = r.status === 'Diterima Sample' ? 'ok' : (r.status === 'Ditolak' ? 'ng' : (r.status === 'Dikeluarkan Gudang' ? 'info' : 'warn'));
+            return '<tr><td><strong>' + esc(r.id) + '</strong><div class="small muted">' + esc(r.requestedAt) + '</div></td>' +
+              '<td><strong>' + esc(r.srId) + '</strong>' + (srObj ? '<div class="small muted">' + esc(srObj.buyer) + ' · ' + esc(srObj.style) + ' (' + esc(srObj.color) + '/' + esc(srObj.size) + ')</div>' : '') + '</td>' +
+              '<td><strong>' + Number(r.qtyReplace || 0) + ' pcs</strong><div class="small muted">' + esc((r.labels || []).join(', ')) + '</div></td>' +
+              '<td class="small"><strong>' + esc(r.reason) + '</strong>' + (r.notes ? '<div class="muted">' + esc(r.notes) + '</div>' : '') + (r.defectPhotoPath ? '<div><a href="/' + esc(r.defectPhotoPath) + '" target="_blank">📷 Lihat Foto Cacat</a></div>' : '') + '</td>' +
+              '<td><span class="badge ' + stCls + '">' + esc(r.status) + '</span>' + (r.rejectedReason ? '<div class="small muted">' + esc(r.rejectedReason) + '</div>' : '') + '</td>' +
+              '<td class="small">Minta: ' + esc(r.requestedBy) + (r.issuedBy ? '<br>Gudang: ' + esc(r.issuedBy) + ' (' + esc(r.issuedAt) + ')' : '') + (r.receivedBy ? '<br>Terima: ' + esc(r.receivedBy) + ' (' + esc(r.receivedAt) + ')' : '') + '</td></tr>';
+          }).join('') : '<tr><td colspan="6" class="muted">Belum ada permintaan penggantian label sample (0% scrap sample).</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        reportPrintFooter();
     }
 
     if (rTab === 'audit') {
-      return tabsHtml + '<div class="card"><h2>Log audit sistem (U-02)</h2><div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Pengguna</th><th>Aksi</th><th>Objek</th></tr></thead><tbody>' +
-        state.audit.slice(0, 100).map(function (a) { return '<tr><td>' + esc(a.at) + '</td><td>' + esc(a.user) + '</td><td>' + esc(a.action) + '</td><td>' + esc(a.object) + '</td></tr>'; }).join('') +
-        '</tbody></table></div></div>';
+      var auditRows = filteredAuditReport();
+      var auditUsers = [];
+      (state.audit || []).forEach(function (a) { if (a.user && auditUsers.indexOf(a.user) === -1) auditUsers.push(a.user); });
+      var auditFilterSummary = [
+        f.auditQ ? ('Cari: "' + f.auditQ + '"') : '',
+        f.auditUser ? ('Pengguna: ' + f.auditUser) : ''
+      ].filter(Boolean).join(' · ') || 'Semua Log Audit Terbaru';
+
+      return tabsHtml +
+        reportPrintHeader('Log Audit Sistem (U-02 · Append-Only)', auditFilterSummary) +
+        '<div class="card">' +
+          '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+            '<div><h2 style="margin:0">Log Audit Sistem (U-02)</h2><div class="small muted">Menampilkan ' + auditRows.length + ' dari ' + state.audit.length + ' entri log terbaru (pencatatan append-only tidak dapat dihapus).</div></div>' +
+            '<div class="row no-print" style="gap:6px;flex-wrap:wrap"><button class="btn primary sm" type="button" data-act="exportAuditCsv">Ekspor Log Audit (CSV)</button><button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button></div>' +
+          '</div>' +
+          '<form id="rpAuditForm" class="report-filter-bar mb no-print">' +
+            '<input type="text" id="rpAuditQ" placeholder="Cari aksi, objek, ID, tanggal (YYYY-MM-DD)" value="' + esc(f.auditQ) + '" style="flex:1;min-width:200px">' +
+            '<select id="rpAuditUser"><option value="">Semua Pengguna</option>' +
+              auditUsers.map(function (u) { return '<option value="' + esc(u) + '"' + (f.auditUser === u ? ' selected' : '') + '>' + esc(u) + '</option>'; }).join('') +
+            '</select>' +
+            '<div class="report-btn-group"><button class="btn primary sm" type="submit">Terapkan</button><button class="btn sm" type="button" data-act="resetReportFilter">Reset</button></div>' +
+          '</form>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th style="width:48px">#</th><th>Waktu</th><th>Pengguna</th><th>Aksi</th><th>Objek</th></tr></thead><tbody>' +
+          (auditRows.length ? auditRows.map(function (a, idx) {
+            return '<tr><td class="small muted">' + (idx + 1) + '</td><td class="small">' + esc(a.at) + '</td><td><strong>' + esc(a.user) + '</strong></td><td>' + esc(a.action) + '</td><td><code>' + esc(a.object) + '</code></td></tr>';
+          }).join('') : '<tr><td colspan="5" class="muted">Tidak ada log audit yang cocok dengan filter.</td></tr>') +
+          '</tbody></table></div>' +
+        '</div>' +
+        reportPrintFooter();
     }
 
-    return tabsHtml + '<div class="card"><h2>Riwayat penerimaan gudang (R-02)</h2><form id="rpForm" class="form-row-responsive mb">' +
-      '<input type="text" id="rpQ" placeholder="Cari PO, style, supplier, tanggal (YYYY-MM-DD)" value="' + esc(state.reportFilter.q) + '" style="flex:1">' +
-      '<select id="rpD" style="width:auto"><option value="">Semua keputusan</option>' + ['TERIMA', 'TAHAN', 'TOLAK', 'MENUNGGU MARKETING'].map(function (d) { return '<option' + (state.reportFilter.decision === d ? ' selected' : '') + '>' + d + '</option>'; }).join('') + '</select>' +
-      '<div class="report-btn-group"><button class="btn primary" type="submit">Cari</button><button class="btn" type="button" data-act="exportCsv">Ekspor Excel (CSV)</button><button class="btn" type="button" data-act="exportPdf">Cetak / PDF</button></div></form>' +
-      '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID</th><th>Tanggal</th><th>PO</th><th>Supplier</th><th>Style</th><th>Sampel</th><th>Gagal</th><th>Keputusan</th><th>Petugas</th></tr></thead><tbody>' +
-      (rows.length ? rows.map(function (r) {
-        return '<tr><td><strong>' + r.id + '</strong></td><td>' + r.date + '</td><td>' + r.poNumber + '</td><td>' + esc(r.supplier) + '</td><td>' + r.style + '</td><td>' + r.samples + '</td><td>' + r.failed + '</td><td>' + decisionBadge(r.decision) + '</td><td>' + esc(r.officer) + '</td></tr>';
-      }).join('') : '<tr><td colspan="9" class="muted">Tidak ada data.</td></tr>') + '</tbody></table></div>' +
-      '<p class="small muted">Laporan siap diunggah manual ke portal buyer (R-06). Hasil tidak dapat diubah setelah selesai; koreksi dicatat sebagai revisi (U-03).</p></div>';
+    // Tab 1 (default): Penerimaan Gudang (R-02 & R-04)
+    var rows = filteredReceipts();
+    var buyers = [];
+    (state.pos || []).forEach(function (p) { if (p.buyer && buyers.indexOf(p.buyer) === -1) buyers.push(p.buyer); });
+    var terimaCount = rows.filter(function (r) { return r.decision === 'TERIMA'; }).length;
+    var holdRejectCount = rows.filter(function (r) { return r.decision === 'TAHAN' || r.decision === 'TOLAK'; }).length;
+    var waitMktCount = rows.filter(function (r) { return r.decision === 'MENUNGGU MARKETING'; }).length;
+    var batchPassRate = rows.length ? ((terimaCount / rows.length) * 100).toFixed(1) : '0.0';
+    var totalSamples = rows.reduce(function (a, r) { return a + (Number(r.samples) || 0); }, 0);
+    var totalFailed = rows.reduce(function (a, r) { return a + (Number(r.failed) || 0); }, 0);
+    var defectRate = totalSamples > 0 ? ((totalFailed / totalSamples) * 100).toFixed(2) : '0.00';
+    var uniquePos = {};
+    rows.forEach(function (r) { if (r.poNumber) uniquePos[r.poNumber] = true; });
+    var supSummary = computeSupplierSummary(rows);
+    var rcvFilterSummary = [
+      f.q ? ('Cari: "' + f.q + '"') : '',
+      f.buyer ? ('Buyer: ' + f.buyer) : '',
+      f.decision ? ('Keputusan: ' + f.decision) : '',
+      (f.dateFrom || f.dateTo) ? ('Periode: ' + (f.dateFrom || 'Awal') + ' s/d ' + (f.dateTo || 'Sekarang')) : ''
+    ].filter(Boolean).join(' · ') || 'Semua Penerimaan Gudang';
+
+    return tabsHtml +
+      reportPrintHeader('Laporan Penerimaan Gudang & Performa Supplier (R-02 / R-04)', rcvFilterSummary) +
+      '<div class="grid g4 mb report-kpi-grid">' +
+        reportKpiCard(rows.length, 'Total Batch Penerimaan', Object.keys(uniquePos).length + ' VPO · ' + (waitMktCount ? waitMktCount + ' tunggu Marketing' : 'Semua terproses'), 'info') +
+        reportKpiCard(rows.length ? (batchPassRate + '%') : '-', 'Tingkat Lulus Batch', 'TERIMA: ' + terimaCount + ' · TAHAN/TOLAK: ' + holdRejectCount, holdRejectCount > 0 ? 'warn' : 'ok') +
+        reportKpiCard(totalSamples.toLocaleString('id-ID'), 'Total Sampel Diperiksa', 'Sampling AQL / Visual di Gudang', 'accent') +
+        reportKpiCard(totalFailed.toLocaleString('id-ID') + ' (' + defectRate + '%)', 'Sampel Gagal / Defect', totalFailed > 0 ? 'Perlu evaluasi supplier terkait' : 'Zero defect pada periode ini', totalFailed > 0 ? 'ng' : 'ok') +
+      '</div>' +
+      '<div class="card mb">' +
+        '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Riwayat Penerimaan Gudang (R-02)</h2>' +
+        '<div class="row no-print" style="gap:6px;flex-wrap:wrap">' +
+          '<button class="btn primary sm" type="button" data-act="exportCsv">Ekspor Penerimaan (CSV)</button>' +
+          '<button class="btn sm" type="button" data-act="exportSupplierCsv">Ekspor Supplier (CSV)</button>' +
+          '<button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button>' +
+        '</div></div>' +
+        '<form id="rpForm" class="report-filter-bar mb no-print">' +
+          '<input type="text" id="rpQ" placeholder="Cari ID, PO, Job, Style, Supplier, Petugas" value="' + esc(f.q) + '" style="flex:1;min-width:190px">' +
+          '<select id="rpBuyer"><option value="">Semua Buyer</option>' +
+            buyers.map(function (b) { return '<option value="' + esc(b) + '"' + (f.buyer === b ? ' selected' : '') + '>' + esc(b) + '</option>'; }).join('') +
+          '</select>' +
+          '<select id="rpD"><option value="">Semua Keputusan</option>' +
+            ['TERIMA', 'TAHAN', 'TOLAK', 'MENUNGGU MARKETING'].map(function (d) { return '<option value="' + d + '"' + (f.decision === d ? ' selected' : '') + '>' + d + '</option>'; }).join('') +
+          '</select>' +
+          '<input type="date" id="rpFrom" value="' + esc(f.dateFrom) + '" title="Dari tanggal">' +
+          '<input type="date" id="rpTo" value="' + esc(f.dateTo) + '" title="Sampai tanggal">' +
+          '<div class="report-btn-group"><button class="btn primary sm" type="submit">Terapkan</button><button class="btn sm" type="button" data-act="resetReportFilter">Reset</button></div>' +
+        '</form>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID &amp; Rev</th><th>Tanggal</th><th>Job &amp; Buyer</th><th>PO / Style</th><th>Supplier</th><th>Sampel / Gagal</th><th>Keputusan</th><th>Petugas &amp; Catatan</th></tr></thead><tbody>' +
+        (rows.length ? rows.map(function (r) {
+          var meta = receiptBuyerJob(r);
+          var rDef = (Number(r.samples) || 0) > 0 ? (((Number(r.failed) || 0) / Number(r.samples)) * 100).toFixed(1) : '0.0';
+          return '<tr><td><strong>' + esc(r.id) + '</strong>' + (r.revision ? '<div class="small muted">' + esc(r.revision) + '</div>' : '') + '</td>' +
+            '<td class="small">' + esc(r.date) + '</td>' +
+            '<td><strong>' + esc(meta.buyer) + '</strong>' + (meta.jobCode ? '<div class="small muted">Job ' + esc(meta.jobCode) + '</div>' : '') + '</td>' +
+            '<td><strong>' + esc(r.poNumber) + '</strong><div class="small muted">' + esc(r.style) + (meta.labelType ? ' · ' + esc(meta.labelType) : '') + '</div></td>' +
+            '<td>' + esc(r.supplier) + '</td>' +
+            '<td><strong>' + Number(r.samples || 0) + '</strong> / ' + (Number(r.failed) > 0 ? '<span class="badge ng">' + r.failed + ' (' + rDef + '%)</span>' : '<span class="badge ok">0</span>') + '</td>' +
+            '<td>' + decisionBadge(r.decision) + '</td>' +
+            '<td class="small"><strong>' + esc(r.officer) + '</strong>' + (r.note ? '<div class="muted">' + esc(r.note) + '</div>' : '') + '</td></tr>';
+        }).join('') : '<tr><td colspan="8" class="muted">Tidak ada data penerimaan gudang yang cocok dengan filter.</td></tr>') + '</tbody></table></div>' +
+        '<p class="small muted mt">Laporan siap diunggah manual ke portal buyer (R-06). Hasil tidak dapat diubah setelah selesai; koreksi dicatat sebagai revisi (U-03).</p>' +
+      '</div>' +
+      '<div class="card">' +
+        '<h2 style="margin-bottom:8px">Ringkasan Performa Supplier (R-04 · ' + supSummary.length + ' Supplier)</h2>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Supplier</th><th>Total Batch</th><th>TERIMA</th><th>TAHAN / TOLAK</th><th>Total Sampel</th><th>Gagal</th><th>Defect Rate</th><th>Tingkat Lulus</th></tr></thead><tbody>' +
+        (supSummary.length ? supSummary.map(function (sp) {
+          var tone = sp.defectRate >= 5 ? 'ng' : (sp.defectRate > 0 ? 'warn' : 'ok');
+          return '<tr><td><strong>' + esc(sp.supplier) + '</strong></td>' +
+            '<td>' + sp.batches + '</td>' +
+            '<td><span class="badge ok">' + sp.terima + '</span></td>' +
+            '<td>' + ((sp.tahan + sp.tolak) > 0 ? '<span class="badge ng">' + (sp.tahan + sp.tolak) + '</span>' : '<span class="small muted">0</span>') + '</td>' +
+            '<td>' + sp.samples.toLocaleString('id-ID') + '</td>' +
+            '<td>' + (sp.failed > 0 ? '<span class="badge ng">' + sp.failed + '</span>' : '0') + '</td>' +
+            '<td><span class="badge ' + tone + '">' + sp.defectRate.toFixed(2) + '%</span></td>' +
+            '<td><strong>' + sp.passRate.toFixed(1) + '%</strong></td></tr>';
+        }).join('') : '<tr><td colspan="8" class="muted">Belum ada data supplier pada periode ini.</td></tr>') + '</tbody></table></div>' +
+      '</div>' +
+      reportPrintFooter();
   }
 
   function bindReports() {
     var rf = document.getElementById('rpForm');
     if (rf) rf.addEventListener('submit', function (e) {
       e.preventDefault();
-      state.reportFilter = { q: document.getElementById('rpQ').value.trim(), decision: document.getElementById('rpD').value };
+      var f = ensureReportFilter();
+      f.q = (document.getElementById('rpQ').value || '').trim();
+      f.buyer = document.getElementById('rpBuyer').value || '';
+      f.decision = document.getElementById('rpD').value || '';
+      f.dateFrom = document.getElementById('rpFrom').value || '';
+      f.dateTo = document.getElementById('rpTo').value || '';
+      render();
+    });
+    var srf = document.getElementById('rpSrForm');
+    if (srf) srf.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = ensureReportFilter();
+      f.srQ = (document.getElementById('rpSrQ').value || '').trim();
+      f.srBuyer = document.getElementById('rpSrBuyer').value || '';
+      f.srStatus = document.getElementById('rpSrStatus').value || '';
+      render();
+    });
+    var prf = document.getElementById('rpProdForm');
+    if (prf) prf.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = ensureReportFilter();
+      f.prodQ = (document.getElementById('rpProdQ').value || '').trim();
+      f.qcStation = document.getElementById('rpQcSt').value || '';
+      f.qcResult = document.getElementById('rpQcRes').value || '';
+      render();
+    });
+    var auf = document.getElementById('rpAuditForm');
+    if (auf) auf.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = ensureReportFilter();
+      f.auditQ = (document.getElementById('rpAuditQ').value || '').trim();
+      f.auditUser = document.getElementById('rpAuditUser').value || '';
       render();
     });
   }
 
-  function exportCsv() {
-    var rows = filteredReceipts();
-    var head = ['ID', 'Tanggal', 'PO', 'Supplier', 'Style', 'Sampel', 'Gagal', 'Keputusan', 'Petugas'];
-    var csv = [head].concat(rows.map(function (r) { return [r.id, r.date, r.poNumber, r.supplier, r.style, r.samples, r.failed, r.decision, r.officer]; }))
-      .map(function (line) { return line.map(function (c) { return '"' + String(c).replace(/"/g, '""') + '"'; }).join(';'); }).join('\r\n');
+  function sanitizeCsvCell(val) {
+    var s = (val === undefined || val === null) ? '' : String(val);
+    if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-\d+(\.\d+)?$/.test(s))) {
+      s = "'" + s;
+    }
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+
+  function downloadCsvFile(filename, head, rows, auditLabel) {
+    if (!rows || !rows.length) {
+      toast('Tidak ada data untuk diekspor sesuai filter saat ini.');
+      return;
+    }
+    var csv = [head].concat(rows)
+      .map(function (line) { return line.map(sanitizeCsvCell).join(';'); })
+      .join('\r\n');
     var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'laporan-penerimaan-' + today() + '.csv';
+    a.download = filename;
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    logAudit('Ekspor laporan CSV', rows.length + ' baris');
+    logAudit(auditLabel || 'Ekspor laporan CSV', rows.length + ' baris');
+    toast('Berhasil mengekspor ' + rows.length + ' baris ke ' + filename);
+  }
+
+  function exportCsv() {
+    var rows = filteredReceipts();
+    var head = ['ID', 'Revisi', 'Tanggal', 'Job', 'Buyer', 'PO', 'Jenis Label', 'Supplier', 'Style', 'Sampel', 'Gagal', 'Defect (%)', 'Keputusan', 'Petugas', 'Catatan'];
+    var data = rows.map(function (r) {
+      var meta = receiptBuyerJob(r);
+      var defPct = (Number(r.samples) || 0) > 0 ? (((Number(r.failed) || 0) / Number(r.samples)) * 100).toFixed(2) : '0.00';
+      return [r.id, r.revision || '', r.date, meta.jobCode, meta.buyer, r.poNumber, meta.labelType, r.supplier, r.style, r.samples, r.failed, defPct, r.decision, r.officer, r.note || ''];
+    });
+    downloadCsvFile('laporan-penerimaan-' + today() + '.csv', head, data, 'Ekspor laporan Penerimaan Gudang CSV');
+  }
+
+  function exportSupplierCsv() {
+    var sup = computeSupplierSummary(filteredReceipts());
+    var head = ['Supplier', 'Total Batch', 'TERIMA', 'TAHAN', 'TOLAK', 'Menunggu Marketing', 'Total Sampel', 'Sampel Gagal', 'Defect Rate (%)', 'Tingkat Lulus Batch (%)'];
+    var data = sup.map(function (s) {
+      return [s.supplier, s.batches, s.terima, s.tahan, s.tolak, s.pending, s.samples, s.failed, s.defectRate.toFixed(2), s.passRate.toFixed(1)];
+    });
+    downloadCsvFile('laporan-performa-supplier-' + today() + '.csv', head, data, 'Ekspor laporan Performa Supplier CSV');
   }
 
   function exportSrCsv() {
-    var rows = state.srs || [];
-    var head = ['ID', 'Job', 'Buyer', 'Style', 'Jenis Sample', 'Round', 'Warna', 'Ukuran', 'Qty', 'Status', 'Kurir', 'RWBILL/AWB', 'Tanggal Kirim', 'Respon Buyer', 'Reviewer Buyer'];
-    var csv = [head].concat(rows.map(function (s) {
+    var rows = filteredSrsReport();
+    var head = ['ID', 'Job', 'Buyer', 'Style', 'Jenis Sample', 'Round', 'Warna', 'Ukuran', 'Qty Awal', 'Qty Penggantian (RPL)', 'Status', 'Kurir', 'RWBILL/AWB', 'Jumlah Dokumen Kirim', 'Tanggal Kirim', 'Respon Buyer', 'Reviewer Buyer'];
+    var data = rows.map(function (s) {
       var sh = s.shipment || {};
       var fb = s.buyerFeedback || {};
-      return [s.id, s.jobCode || '', s.buyer, s.style, s.sampleType || 'PP Sample', s.submissionRound || 1, s.color, s.size, s.qty, s.status, sh.courier || '', sh.awbNumber || '', sh.shippedDate || s.shipDate || '', fb.status || '', fb.reviewer || ''];
-    })).map(function (line) { return line.map(function (c) { return '"' + String(c === undefined || c === null ? '' : c).replace(/"/g, '""') + '"'; }).join(';'); }).join('\r\n');
-    var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
-    var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'laporan-sample-rwbill-' + today() + '.csv';
-    a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    logAudit('Ekspor laporan Sample & RWBILL CSV', rows.length + ' baris');
+      var rplQty = (state.srReplacements || []).filter(function (r) { return r.srId === s.id && r.status !== 'Ditolak'; }).reduce(function (a, r) { return a + (Number(r.qtyReplace) || 0); }, 0);
+      return [s.id, s.jobCode || '', s.buyer, s.style, s.sampleType || 'PP Sample', s.submissionRound || 1, s.color, s.size, s.qty, rplQty, s.status, sh.courier || '', sh.awbNumber || '', (sh.documents || []).length, sh.shippedDate || s.shipDate || '', fb.status || '', fb.reviewer || ''];
+    });
+    downloadCsvFile('laporan-sample-rwbill-' + today() + '.csv', head, data, 'Ekspor laporan Sample & RWBILL CSV');
+  }
+
+  function exportRplCsv() {
+    var rows = filteredReplacementsReport(filteredSrsReport());
+    var head = ['ID Tiket', 'Waktu Permintaan', 'ID Sample', 'Buyer', 'Style', 'Warna', 'Ukuran', 'Qty Pengganti', 'Komponen Label', 'Alasan Cacat', 'Catatan', 'Status', 'Peminta', 'Dikeluarkan Gudang', 'Waktu Keluar', 'Diterima Sample', 'Waktu Terima'];
+    var data = rows.map(function (r) {
+      var s = findSr(r.srId) || {};
+      return [r.id, r.requestedAt, r.srId, s.buyer || '', s.style || '', s.color || '', s.size || '', r.qtyReplace, (r.labels || []).join(', '), r.reason, r.notes || '', r.status, r.requestedBy, r.issuedBy || '', r.issuedAt || '', r.receivedBy || '', r.receivedAt || ''];
+    });
+    downloadCsvFile('laporan-penggantian-label-sample-' + today() + '.csv', head, data, 'Ekspor laporan Penggantian Label Sample CSV');
+  }
+
+  function exportProdSummaryCsv() {
+    var rows = filteredProdOrdersReport();
+    var head = ['ID Produksi', 'Mulai', 'Dimulai Oleh', 'Job', 'Buyer', 'Style', 'Target Qty', 'Status', 'Acuan Approval SR', 'Catatan Override', 'Issuing Line (pcs)', 'Scrap Line (pcs)', 'Retur Gudang (pcs)', 'QC PASS', 'QC NG', 'QC Pass Rate (%)'];
+    var data = rows.map(function (pr) {
+      var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
+      var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var retIn = iss.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
+      var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
+      var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
+      var qRate = qcs.length ? ((qPass / qcs.length) * 100).toFixed(1) : '0.0';
+      return [pr.id, pr.startedAt, pr.startedBy || '', pr.jobCode, pr.buyer, pr.style, pr.targetQty || 0, pr.status, pr.approvedSrId || '', pr.overrideNote || '', bulkOut, scrapOut, retIn, qPass, qNg, qRate];
+    });
+    downloadCsvFile('laporan-rekap-produksi-' + today() + '.csv', head, data, 'Ekspor laporan Rekap Produksi CSV');
+  }
+
+  function exportIssuanceCsv() {
+    var rows = filteredIssuancesReport();
+    var head = ['ID', 'Waktu', 'ID Produksi', 'Job', 'PO', 'Line', 'Tipe', 'Warna', 'Ukuran', 'Qty (pcs)', 'Barcode', 'Terverifikasi', 'Alasan', 'Dikeluarkan Oleh', 'Diterima Oleh'];
+    var data = rows.map(function (li) {
+      return [li.id, li.createdAt, li.prodId, li.jobCode, li.poNumber, li.lineName, li.issueType, li.color, li.size, li.qty, li.scannedUpc || '', li.verifiedOk ? 'YA' : 'VISUAL', li.reason || '', li.issuedBy || '', li.receivedBy || ''];
+    });
+    downloadCsvFile('laporan-issuing-label-' + today() + '.csv', head, data, 'Ekspor laporan Issuing Label CSV');
   }
 
   function exportProdQcCsv() {
-    var rows = state.qcScans || [];
-    var head = ['ID', 'Waktu', 'ID Produksi', 'Job', 'Buyer', 'Style', 'Pos QC', 'Line', 'Karton', 'Kode Barcode', 'Warna', 'Ukuran', 'Hasil', 'Alasan NG', 'Operator QC'];
-    var csv = [head].concat(rows.map(function (q) {
-      return [q.id, q.createdAt, q.prodId, q.jobCode, q.buyer, q.style, q.station, q.lineName, q.cartonNo || '', q.scannedCode || 'VISUAL', q.matchedColor || q.expectedColor || '', q.matchedSize || q.expectedSize || '', q.result, q.failReason || '', q.operatorName];
-    })).map(function (line) { return line.map(function (c) { return '"' + String(c === undefined || c === null ? '' : c).replace(/"/g, '""') + '"'; }).join(';'); }).join('\r\n');
-    var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
-    var a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'laporan-produksi-qc-' + today() + '.csv';
-    a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    logAudit('Ekspor laporan Produksi & QC CSV', rows.length + ' baris');
+    var rows = filteredQcScansReport();
+    var head = ['ID', 'Waktu', 'ID Produksi', 'Job', 'Buyer', 'Style', 'Pos QC', 'Line', 'Karton', 'Kode Barcode', 'Warna', 'Ukuran', 'Hasil', 'Alasan NG', 'Bukti Foto', 'Operator QC'];
+    var data = rows.map(function (q) {
+      return [q.id, q.createdAt, q.prodId, q.jobCode, q.buyer, q.style, qcStationLabel(q.station), q.lineName, q.cartonNo || '', q.scannedCode || 'VISUAL', q.matchedColor || q.expectedColor || '', q.matchedSize || q.expectedSize || '', q.result, q.failReason || '', q.photoPath ? ('/' + q.photoPath) : '', q.operatorName];
+    });
+    downloadCsvFile('laporan-log-qc-' + today() + '.csv', head, data, 'Ekspor laporan Log Scan QC CSV');
+  }
+
+  function exportAuditCsv() {
+    var rows = filteredAuditReport();
+    var head = ['No', 'Waktu', 'Pengguna', 'Aksi', 'Objek'];
+    var data = rows.map(function (a, i) { return [i + 1, a.at, a.user, a.action, a.object]; });
+    downloadCsvFile('laporan-log-audit-' + today() + '.csv', head, data, 'Ekspor Log Audit CSV');
   }
 
   // ------------------------------------------------------------------ PILAR B: MODAL PENGGANTIAN LABEL SAMPLE (RE-ISSUE · WAJIB FOTO CACAT)
@@ -6112,6 +6601,8 @@
         result: 'NG', failReason: ''
       });
     },
+    exportProdSummaryCsv: exportProdSummaryCsv,
+    exportIssuanceCsv: exportIssuanceCsv,
     exportProdQcCsv: exportProdQcCsv,
     rcvDecide: function (a) { var p = a.split('|'); receiptDecide(p[0], p[1]); },
     startFinalCam: startFinalCamera,
@@ -6301,7 +6792,19 @@
     },
     settingsTab: function (t) { state.settingsTab = t || 'users'; render(); },
     reportTab: function (t) { state.reportTab = t || 'receipts'; render(); },
+    resetReportFilter: function () {
+      var f = ensureReportFilter();
+      var rTab = state.reportTab || 'receipts';
+      if (rTab === 'receipts') { f.q = ''; f.buyer = ''; f.decision = ''; f.dateFrom = ''; f.dateTo = ''; }
+      else if (rTab === 'srs') { f.srQ = ''; f.srBuyer = ''; f.srStatus = ''; }
+      else if (rTab === 'prodqc') { f.prodQ = ''; f.qcStation = ''; f.qcResult = ''; }
+      else if (rTab === 'audit') { f.auditQ = ''; f.auditUser = ''; }
+      render();
+    },
+    exportSupplierCsv: exportSupplierCsv,
     exportSrCsv: exportSrCsv,
+    exportRplCsv: exportRplCsv,
+    exportAuditCsv: exportAuditCsv,
     changeUserPass: function (uname) {
       var u = state.users.filter(function (x) { return x.username === uname; })[0];
       if (!u) return;
