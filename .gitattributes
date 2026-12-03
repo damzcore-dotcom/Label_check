@@ -1,0 +1,10 @@
+*.db binary
+*.sqlite binary
+*.pdf binary
+*.xlsx binary
+*.xls binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.zip binary

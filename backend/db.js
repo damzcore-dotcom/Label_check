@@ -51,7 +51,22 @@ function todayStr() {
 function createDbInstance(customDbPath, opts) {
   ensureDirs();
   const dbPath = customDbPath || path.join(STORAGE_DIR, 'labelcheck.db');
-  const db = new DatabaseSync(dbPath);
+  let db = new DatabaseSync(dbPath);
+  // Proteksi otomatis terhadap file -wal/-shm yatim yang tertinggal setelah git pull menimpa file .db
+  try {
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+  } catch (initErr) {
+    const walFile = dbPath + '-wal';
+    const shmFile = dbPath + '-shm';
+    if (/malformed|corrupt/i.test(String(initErr && initErr.message)) && (fs.existsSync(walFile) || fs.existsSync(shmFile))) {
+      try { db.close(); } catch (_) {}
+      try { if (fs.existsSync(walFile)) fs.unlinkSync(walFile); } catch (_) {}
+      try { if (fs.existsSync(shmFile)) fs.unlinkSync(shmFile); } catch (_) {}
+      db = new DatabaseSync(dbPath);
+    } else {
+      throw initErr;
+    }
+  }
   const onChange = (opts && typeof opts.onChange === 'function') ? opts.onChange : null;
   function notifyChange(scope, detail) {
     if (onChange) {
