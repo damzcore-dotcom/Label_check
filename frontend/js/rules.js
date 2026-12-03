@@ -345,6 +345,17 @@
     if (viewId === 'dashboard') {
       return role === 'marketing' ? 'decide' : 'view';
     }
+    if (viewId === 'production') {
+      if (role === 'gudang') return 'issue';
+      if (role === 'marketing') return 'manage';
+      if (role === 'admin') return 'full';
+      return 'view';
+    }
+    if (viewId === 'qc') {
+      if (role === 'qc') return 'act';
+      if (role === 'admin') return 'full';
+      return 'view';
+    }
     return 'act';
   }
 
@@ -475,6 +486,83 @@
     return { ok: true, hits: hits };
   }
 
+  /*
+   * Titik 6 (QC Produksi Multi-User): validasi barcode label pada baju/karton produksi.
+   * ctx = { jobCode, style, buyer, jobPos, master, expectedColor, expectedSize, station }
+   */
+  function verifyQcScan(rawCode, ctx) {
+    var upc = normalizeBarcode(rawCode);
+    var checks = [];
+    var add = function (id, ok, msg) { checks.push({ id: id, ok: ok, msg: msg }); };
+    var allowGtin14 = !!(ctx && (ctx.station === 'PACKING_CARTON' || ctx.allowGtin14));
+
+    var validDigit = isValidSupportedBarcode(upc, true);
+    add('F-05', validDigit, validDigit
+      ? (upc.length === 14 ? 'Check digit GTIN-14 valid' : 'Check digit UPC-A valid')
+      : 'Barcode bukan UPC-A (12 digit) atau GTIN-14 (14 digit) valid');
+    if (!validDigit) return finish();
+
+    var reg = (ctx.master || []).filter(function (m) {
+      return m.upc === upc || m.masterUpc === upc || m.caseUpc === upc;
+    })[0];
+    add('V-01', !!reg, reg ? 'Barcode terdaftar di master data' : 'Barcode tidak terdaftar di master data');
+    if (!reg) return finish();
+
+    var sameStyle = String(reg.style || '').trim().toUpperCase() === String(ctx.style || '').trim().toUpperCase();
+    add('V-06', sameStyle, sameStyle ? 'Sesuai style ' + ctx.style : 'Salah style! Label milik style ' + reg.style + ' (PO ' + reg.poNumber + ')');
+
+    var matchedPo = null;
+    var matchedItem = null;
+    (ctx.jobPos || []).forEach(function (p) {
+      if (matchedItem) return;
+      var found = (p.items || []).filter(function (i) {
+        return i.upc === upc || i.masterUpc === upc || i.caseUpc === upc;
+      })[0];
+      if (found) { matchedPo = p; matchedItem = found; }
+    });
+    var inJob = !!matchedItem;
+    add('V-02', inJob, inJob ? 'Sesuai Job ' + (ctx.jobCode || '') + ' (' + matchedPo.poNumber + ')' : 'Barcode tidak ditemukan pada VPO Job ' + (ctx.jobCode || ''));
+
+    var actualColor = (matchedItem && matchedItem.color) || reg.color || '';
+    var actualSize = (matchedItem && matchedItem.size) || reg.size || '';
+
+    if (ctx.expectedColor) {
+      var colorOk = String(actualColor).trim().toUpperCase() === String(ctx.expectedColor).trim().toUpperCase();
+      add('V-04', colorOk, colorOk ? 'Warna sesuai (' + actualColor + ')' : 'SALAH WARNA! Target ' + ctx.expectedColor + ', terbaca ' + actualColor);
+    } else {
+      add('V-04', true, 'Warna terdeteksi: ' + (actualColor || '-'));
+    }
+
+    if (ctx.expectedSize) {
+      var sizeOk = normalizeSize(actualSize) === normalizeSize(ctx.expectedSize);
+      add('V-05', sizeOk, sizeOk ? 'Ukuran sesuai (' + actualSize + ')' : 'SALAH UKURAN! Target ' + ctx.expectedSize + ', terbaca ' + actualSize);
+    } else {
+      add('V-05', true, 'Ukuran terdeteksi: ' + (actualSize || '-'));
+    }
+
+    if (matchedPo) {
+      var revOk = !reg.revision || reg.revision === matchedPo.activeRevision;
+      add('M-06', revOk, revOk ? 'Revisi aktif (' + matchedPo.activeRevision + ')' : 'Label dari revisi lama (' + reg.revision + ')');
+    }
+
+    if (!allowGtin14 && upc.length === 14) {
+      add('QC-ST', false, 'Kode GTIN-14 adalah barcode karton/polybag, bukan label garment di pos ' + (ctx.station || 'QC'));
+    }
+
+    return finish();
+    function finish() {
+      return {
+        ok: checks.every(function (c) { return c.ok; }),
+        upc: upc,
+        checks: checks,
+        poNumber: matchedPo ? matchedPo.poNumber : (reg ? reg.poNumber : ''),
+        matchedColor: (matchedItem && matchedItem.color) || (reg && reg.color) || '',
+        matchedSize: (matchedItem && matchedItem.size) || (reg && reg.size) || '',
+        failReason: checks.filter(function (c) { return !c.ok; }).map(function (c) { return c.id + ': ' + c.msg; }).join(' | ')
+      };
+    }
+  }
+
   return {
     normalizeBarcode: normalizeBarcode,
     upcCheckDigit: upcCheckDigit,
@@ -486,6 +574,7 @@
     isBarcodeLabelType: isBarcodeLabelType,
     verifySample: verifySample,
     verifyVisualLabel: verifyVisualLabel,
+    verifyQcScan: verifyQcScan,
     sizeCoverage: sizeCoverage,
     calcClaimStatus: calcClaimStatus,
     qtyWithinTolerance: qtyWithinTolerance,

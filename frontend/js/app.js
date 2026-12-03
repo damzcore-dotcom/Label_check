@@ -40,6 +40,15 @@
     pos: clone(D.POS),
     jobs: clone(D.JOBS || []),
     packingLists: clone(D.PACKING_LISTS || []),
+    srPieceChecks: [],
+    srReplacements: [],
+    warehouseScans: [],
+    productionOrders: [],
+    labelIssuances: [],
+    qcScans: [],
+    liveConnected: false,
+    prodSelected: null,
+    qcCtx: { prodId: '', station: 'ENDLINE_FINISHING', lineName: 'Line 1', cartonNo: '', expectedColor: '', expectedSize: '', inputMode: '', lastResult: null },
     master: clone(D.MASTER),
     devices: clone(D.DEVICES),
     settings: clone(D.SETTINGS),
@@ -248,6 +257,12 @@
       if (Array.isArray(snap.pos)) state.pos = stripDummyFromList(snap.pos, 'poNumber', DUMMY_POS);
       if (Array.isArray(snap.jobs)) state.jobs = snap.jobs;
       if (Array.isArray(snap.packingLists)) state.packingLists = snap.packingLists;
+      if (Array.isArray(snap.srPieceChecks)) state.srPieceChecks = snap.srPieceChecks;
+      if (Array.isArray(snap.srReplacements)) state.srReplacements = snap.srReplacements;
+      if (Array.isArray(snap.warehouseScans)) state.warehouseScans = snap.warehouseScans;
+      if (Array.isArray(snap.productionOrders)) state.productionOrders = snap.productionOrders;
+      if (Array.isArray(snap.labelIssuances)) state.labelIssuances = snap.labelIssuances;
+      if (Array.isArray(snap.qcScans)) state.qcScans = snap.qcScans;
       if (Array.isArray(snap.master)) state.master = stripDummyFromList(snap.master, 'poNumber', DUMMY_POS);
       if (Array.isArray(snap.devices)) state.devices = stripDummyFromList(snap.devices, 'id', DUMMY_DEVS);
       if (snap.settings && typeof snap.settings === 'object') {
@@ -276,7 +291,7 @@
     }
   }
 
-  function bootstrapFromBackend() {
+  function bootstrapFromBackend(opts) {
     if (location.protocol === 'file:') return;
     fetch('/api/bootstrap', {
       headers: {
@@ -289,9 +304,70 @@
       .then(function (data) {
         if (!data || !data.ok) return;
         applyServerSnapshot(data);
-        render();
+        if (!(opts && opts.silent)) render();
       })
       .catch(function () { /* tetap berjalan dengan localStorage bila offline */ });
+  }
+
+  // Real-Time Multi-User Sync via Server-Sent Events (SSE)
+  var sseSource = null;
+  var sseRefreshTimer = null;
+  function connectLiveEvents() {
+    if (location.protocol === 'file:' || typeof window.EventSource !== 'function') return;
+    if (sseSource) return;
+    try {
+      sseSource = new window.EventSource('/api/events');
+      sseSource.addEventListener('connected', function () {
+        state.liveConnected = true;
+      });
+      sseSource.addEventListener('update', function () {
+        state.liveConnected = true;
+        if (!state.user) return;
+        // Jangan ganggu user yang sedang mengetik di modal atau sedang membuka live kamera
+        var activeEl = document.activeElement;
+        var isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT') && activeEl.id !== 'scInput' && activeEl.id !== 'qcScanInput';
+        if (document.querySelector('.modal-bg') || isTyping) return;
+        clearTimeout(sseRefreshTimer);
+        sseRefreshTimer = setTimeout(function () {
+          bootstrapFromBackend();
+        }, 350);
+      });
+      sseSource.onerror = function () {
+        state.liveConnected = false;
+      };
+    } catch (e) {
+      state.liveConnected = false;
+    }
+  }
+
+  function postAtomicJson(endpoint, payload, onSuccess, onError) {
+    if (!state.backendOnline || typeof fetch !== 'function') {
+      if (onError) onError('Mode offline: fitur ini membutuhkan koneksi ke server SQLite.');
+      return;
+    }
+    fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-session-token': getSessionToken(),
+        'x-device-token': getDeviceToken()
+      },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'Respon server tidak valid' }; }); })
+      .then(function (res) {
+        if (!res || !res.ok) {
+          if (onError) onError((res && res.error) || 'Permintaan gagal diproses');
+          else toast((res && res.error) || 'Permintaan gagal diproses');
+          return;
+        }
+        if (res.state) applyServerSnapshot(res.state);
+        if (onSuccess) onSuccess(res);
+      })
+      .catch(function (err) {
+        if (onError) onError('Gagal menghubungi server: ' + err.message);
+        else toast('Gagal menghubungi server: ' + err.message);
+      });
   }
 
   // Segarkan otomatis dari server saat pengguna berpindah kembali ke tab browser ini (mencegah data basi antar tab)
@@ -505,6 +581,7 @@
   function logout(msg) {
     stopCamera();
     stopFinalCamera();
+    stopQcCamera();
     var uname = state.user ? state.user.name : '';
     if (state.backendOnline) {
       fetch('/api/auth/logout', {
@@ -529,6 +606,7 @@
     if (!can(view)) { toast('Menu ini tidak tersedia untuk peran Anda (sesuai Matriks Hak Akses)'); return; }
     if (view !== 'scan') stopCamera();
     if (view !== 'final') stopFinalCamera();
+    if (view !== 'qc') stopQcCamera();
     state.view = view;
     saveLocalState();
     render();
@@ -536,17 +614,31 @@
   }
 
   // ------------------------------------------------------------------ render utama
-  var ICONS = { home: '⌂', scan: '▣', final: '✓', sr: '☰', po: '⇪', dashboard: '▤', settings: '⚙', reports: '⎙', docs: '✎' };
+  var ICONS = { home: '⌂', scan: '▣', final: '✓', sr: '☰', po: '⇪', production: '🏭', qc: '🔍', dashboard: '▤', settings: '⚙', reports: '⎙', docs: '✎' };
+
+  function pendingReplacementsForRole() {
+    return (state.srReplacements || []).filter(function (r) {
+      if (canAct('sr', 'release') && r.status === 'Diminta') return true;
+      if (canAct('sr', 'sample') && r.status === 'Dikeluarkan Gudang') return true;
+      return false;
+    });
+  }
 
   function navTaskCount(menuId) {
     if (menuId === 'home') {
       var pRHome = state.receipts.filter(function (x) { return x.decision === 'MENUNGGU MARKETING' || x.decision === 'TAHAN'; }).length;
       var pSHome = state.srs.filter(function (s) { return s.decision === 'TAHAN'; }).length;
-      return srTasksForRole().length + (can('dashboard') ? (pRHome + pSHome) : 0);
+      return srTasksForRole().length + pendingReplacementsForRole().length + (can('dashboard') ? (pRHome + pSHome) : 0);
     }
-    if (menuId === 'sr') return srTasksForRole().length;
+    if (menuId === 'sr') return srTasksForRole().length + pendingReplacementsForRole().length;
     if (menuId === 'final') {
       return state.srs.filter(function (s) { return s.status === 'Sample selesai' || s.status === 'Diterima sample'; }).length;
+    }
+    if (menuId === 'production') {
+      return (state.productionOrders || []).filter(function (p) { return p.status === 'Berjalan'; }).length;
+    }
+    if (menuId === 'qc') {
+      return (state.productionOrders || []).filter(function (p) { return p.status === 'Berjalan'; }).length;
     }
     if (menuId === 'scan') {
       var unreceived = state.pos.filter(function (p) {
@@ -589,7 +681,7 @@
       '</aside>' +
       '<main class="main">' +
       '<div class="topbar"><div><h1>' + esc(current ? current.label : '') + '</h1><p>' + esc(D.ROLES[role()]) + '</p></div>' +
-      '<div class="row" style="gap:6px">' + outboxBadge + (state.backendOnline ? '<span class="badge ok">Backend Aktif · ' + esc(state.backendEngine) + '</span>' : '<span class="badge info">Mode Browser Lokal</span>') + '</div></div>' +
+      '<div class="row" style="gap:6px">' + outboxBadge + (state.backendOnline ? '<span class="badge ok">' + (state.liveConnected ? '⚡ Live Multi-User · ' : 'Backend Aktif · ') + esc(state.backendEngine) + '</span>' : '<span class="badge info">Mode Browser Lokal</span>') + '</div></div>' +
       content +
       '</main></div>' +
       '<nav class="bottom-nav">' + menu.map(function (m) {
@@ -703,8 +795,27 @@
     if (can('final')) actions += '<button class="btn ok big block" data-act="go" data-arg="final">✓ Pemeriksaan akhir sample (' + waitingFinalCount + ')</button>';
     if (canAct('sr', 'marketing')) actions += '<button class="btn primary big block" data-act="newSr">+ Buat Sample Request</button>';
     if (canAct('po', 'upload')) actions += '<button class="btn primary big block" data-act="poUpload">⇪ Unggah Excel dan PDF Layout Approval</button>';
+    if (can('production')) actions += '<button class="btn big block" data-act="go" data-arg="production">🏭 Produksi &amp; Issuing Label (' + (state.productionOrders || []).filter(function (p) { return p.status === 'Berjalan'; }).length + ')</button>';
+    if (can('qc')) actions += '<button class="btn ok big block" data-act="go" data-arg="qc">🔍 Monitoring QC Produksi</button>';
     if (can('reports')) actions += '<button class="btn big block" data-act="go" data-arg="reports">⎙ Buka Laporan &amp; Ekspor CSV</button>';
     if (!actions) actions = '<p class="small muted">Tidak ada tombol aksi cepat yang diaktifkan untuk peran Anda di Matriks Hak Akses.</p>';
+
+    var pendingRpls = pendingReplacementsForRole();
+    var rplAlertHtml = pendingRpls.length ?
+      '<div class="card mt" style="border-color:#f59e0b;background:#fffbeb">' +
+      '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">↻ Antrean Penggantian Label Sample (' + pendingRpls.length + ')</h2><span class="badge warn">Butuh Tindakan</span></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Tiket &amp; SR</th><th>Label &amp; Qty</th><th>Alasan Cacat</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+      pendingRpls.map(function (r) {
+        var srObj = findSr(r.srId);
+        return '<tr><td><strong>' + esc(r.id) + '</strong><div class="small muted">' + esc(r.srId) + (srObj ? ' · ' + esc(srObj.style) + ' (' + esc(srObj.color) + ' · ' + esc(srObj.size) + ')' : '') + '</div></td>' +
+          '<td><strong>' + r.qtyReplace + ' pcs</strong><div class="small muted">' + esc((r.labels || []).join(', ')) + '</div></td>' +
+          '<td class="small">' + esc(r.reason) + (r.defectPhotoPath ? ' · <a href="/' + esc(r.defectPhotoPath) + '" target="_blank">Lihat Foto</a>' : '') + '</td>' +
+          '<td><span class="badge ' + (r.status === 'Diminta' ? 'warn' : 'info') + '">' + esc(r.status) + '</span></td>' +
+          '<td><div class="row" style="gap:4px;flex-wrap:wrap">' +
+          (canAct('sr', 'release') && r.status === 'Diminta' ? '<button class="btn sm primary" data-act="srIssueRpl" data-arg="' + esc(r.id) + '">Verifikasi &amp; Keluarkan</button>' : '') +
+          (canAct('sr', 'sample') && r.status === 'Dikeluarkan Gudang' ? '<button class="btn sm ok" data-act="srReceiveRpl" data-arg="' + esc(r.id) + '">✓ Konfirmasi Terima</button>' : '') +
+          '<button class="btn sm" data-act="openSr" data-arg="' + esc(r.srId) + '">Buka SR</button></div></td></tr>';
+      }).join('') + '</tbody></table></div></div>' : '';
 
     return '<div class="grid g2">' +
       '<div class="card"><h2>Tindakan utama</h2><div class="grid">' + actions + '</div></div>' +
@@ -713,6 +824,7 @@
       kpi(tasks.length, 'Tugas Sample Request') +
       kpi(waitingFinalCount, 'Menunggu Kamera Sample') +
       kpi(shippedSrCount + (pendingRcv.length ? ' (' + pendingRcv.length + ' Tahan)' : ''), 'Sample Terkirim ke Buyer') + '</div></div></div>' +
+      rplAlertHtml +
       '<div class="card mt"><div class="row between" style="gap:8px;flex-wrap:wrap"><h2>Daftar Tugas Aktif (' + tasks.length + ')</h2>' + (can('sr') ? '<button class="btn sm" data-act="go" data-arg="sr">Semua Sample Request →</button>' : '') + '</div>' +
       (tasks.length ? '<div class="table-wrap"><table><thead><tr><th>ID &amp; Tahap</th><th>Buyer</th><th>Style / Warna / Ukuran</th><th>Status</th><th>Tindakan Cepat</th></tr></thead><tbody>' +
         tasks.map(function (s) {
@@ -802,6 +914,20 @@
     if (!state.scan || !findPo(state.scan.poNumber)) newScanSession(state.pos[0].poNumber);
     var sc = state.scan;
     var po = findPo(sc.poNumber);
+    // Gabungkan hasil scan atomik dari server untuk PO ini (Multi-User Gudang pada Style/PO sama)
+    var srvScans = (state.warehouseScans || []).filter(function (w) { return w.poNumber === po.poNumber; });
+    if (state.backendOnline && srvScans.length) {
+      sc.results = srvScans.slice();
+      sc.boxScans = {};
+      srvScans.forEach(function (w) {
+        if (w.ok && w.upc) {
+          sc.boxScans[w.box] = sc.boxScans[w.box] || [];
+          if (sc.boxScans[w.box].indexOf(w.upc) === -1) sc.boxScans[w.box].push(w.upc);
+        }
+      });
+    }
+    var activeOfficers = [];
+    sc.results.forEach(function (r) { if (r.officer && activeOfficers.indexOf(r.officer) === -1) activeOfficers.push(r.officer); });
     var isBarcode = R.isBarcodeLabelType(po.labelType, po.hasBarcode, po.buyer);
     var distinctColors = [];
     (po.items || []).forEach(function (it) {
@@ -1010,11 +1136,12 @@
         }).join('') + '</tbody></table></div></div>'
       : '') +
 
-      '<div class="card mt"><h3>Riwayat sampel sesi ini (' + sc.results.length + ')</h3>' +
-      (sc.results.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Boks</th><th>Kode / Mode</th><th>Warna · Ukuran</th><th>Hasil</th><th>Alasan</th></tr></thead><tbody>' +
+      '<div class="card mt"><div class="row between mb" style="gap:6px;flex-wrap:wrap"><h3 style="margin:0">Riwayat sampel sesi ini (' + sc.results.length + ')</h3>' +
+      (activeOfficers.length ? '<span class="badge info">👥 Multi-User Gudang: ' + esc(activeOfficers.join(', ')) + '</span>' : '') + '</div>' +
+      (sc.results.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Petugas</th><th>Boks</th><th>Kode / Mode</th><th>Warna · Ukuran</th><th>Hasil</th><th>Alasan</th></tr></thead><tbody>' +
         sc.results.map(function (r) {
           var fail = r.checks.filter(function (c) { return !c.ok; })[0];
-          return '<tr><td>' + r.at.slice(11) + '</td><td>#' + r.box + '</td><td><code>' + esc(r.upc || 'VISUAL') + '</code></td><td>' + esc(r.item ? ((r.item.color ? r.item.color + ' · ' : '') + r.item.size) : '-') + '</td><td>' + (r.ok ? '<span class="badge ok">OK</span>' : '<span class="badge ng">NG</span>') + '</td><td class="small">' + esc(fail ? fail.id + ': ' + fail.msg : (r.note || '-')) + '</td></tr>';
+          return '<tr><td>' + String(r.at || '').slice(11) + '</td><td class="small"><strong>' + esc(r.officer || (state.user ? state.user.name : '-')) + '</strong></td><td>#' + r.box + '</td><td><code>' + esc(r.upc || 'VISUAL') + '</code></td><td>' + esc(r.item ? ((r.item.color ? r.item.color + ' · ' : '') + r.item.size) : '-') + '</td><td>' + (r.ok ? '<span class="badge ok">OK</span>' : '<span class="badge ng">NG</span>') + '</td><td class="small">' + esc(fail ? fail.id + ': ' + fail.msg : (r.note || '-')) + '</td></tr>';
         }).join('') + '</tbody></table></div>' : '<p class="muted small">Belum ada.</p>') + '</div>';
   }
 
@@ -1089,11 +1216,28 @@
     res.box = sc.box;
     res.at = now();
     res.source = source || 'manual';
+    res.officer = state.user ? state.user.name : 'Petugas Gudang';
     if (res.ok) {
       sc.boxScans[sc.box] = boxScans.concat(boxScans.indexOf(upc) === -1 ? [upc] : []);
     }
     sc.results.unshift(res);
     beep(res.ok);
+
+    // Simpan atomik ke server agar multi-user Gudang pada PO/Style sama langsung sinkron
+    if (state.backendOnline) {
+      postAtomicJson('/api/warehouse/scan', {
+        poNumber: sc.poNumber,
+        boxNo: sc.box,
+        targetColor: sc.targetColor || '',
+        plId: sc.plId || '',
+        upc: upc,
+        mode: 'BARCODE',
+        ok: res.ok,
+        checks: res.checks,
+        item: res.item || null,
+        officerName: res.officer
+      }, function () { render(); });
+    }
 
     // MB-05 & R-01: Kirim bukti tangkapan sampel langsung ke server (tidak ke galeri ponsel).
     var imgUrl = generateEvidenceDataUrl(sc.poNumber, sc.box, upc, res.ok);
@@ -1130,9 +1274,25 @@
     res.box = sc.box;
     res.at = now();
     res.source = 'visual';
+    res.officer = state.user ? state.user.name : 'Petugas Gudang';
     res.note = data.fileName ? ('Foto: ' + data.fileName + (data.sizeNote ? ' (' + data.sizeNote + ')' : '')) : 'Pemeriksaan visual non-barcode';
     sc.results.unshift(res);
     beep(res.ok);
+
+    if (state.backendOnline) {
+      postAtomicJson('/api/warehouse/scan', {
+        poNumber: sc.poNumber,
+        boxNo: sc.box,
+        targetColor: data.color || '',
+        plId: sc.plId || '',
+        upc: 'VISUAL-' + (data.size || 'ALL'),
+        mode: 'VISUAL',
+        ok: res.ok,
+        checks: res.checks,
+        item: res.item || { color: data.color, size: data.size },
+        officerName: res.officer
+      }, function () { render(); });
+    }
 
     var imgUrl = data.photoDataUrl || generateEvidenceDataUrl(sc.poNumber, sc.box, 'VIS-' + (data.size || 'ALL'), res.ok);
     sendEvidencePayload({
@@ -1459,6 +1619,13 @@
     });
     logAudit(decision === 'TERIMA' ? 'Menyelesaikan penerimaan (TERIMA)' : 'Mengusulkan keputusan ke marketing', id + ' / PO ' + po.poNumber);
     toast(decision === 'TERIMA' ? 'Penerimaan ' + id + ' selesai (TERIMA). Laporan dibuat.' : 'Usulan dikirim ke marketing (' + id + ')');
+    if (state.backendOnline) {
+      postAtomicJson('/api/warehouse/scan-clear', { poNumber: po.poNumber, byUser: state.user ? state.user.name : 'Gudang' }, function () {
+        newScanSession(po.poNumber);
+        render();
+      });
+      return;
+    }
     newScanSession(po.poNumber);
     render();
   }
@@ -1675,12 +1842,29 @@
       thumbUrl: opts.thumbUrl || prev.thumbUrl || '',
       photoAt: now(),
       sizeNote: opts.sizeNote || prev.sizeNote || '',
-      source: opts.source || 'kamera'
+      source: opts.source || 'kamera',
+      inspectorName: state.user ? state.user.name : 'Petugas Sample'
     };
     state.final.scans[lbl] = next;
 
-    // Kirim foto bukti baju + hangtag/label langsung ke server (MB-05)
-    if (opts.evidenceDataUrl) {
+    // Simpan atomik per potong ke server (Multi-User Sample: 2+ petugas bisa berbagi Potong #1..#N)
+    if (state.backendOnline) {
+      postAtomicJson('/api/sr/piece-check', {
+        srId: sr.id,
+        pieceNo: state.final.piece,
+        labelName: lbl,
+        mode: next.mode,
+        upc: next.upc,
+        manual: next.manual,
+        visualOk: next.visualOk,
+        photoOk: true,
+        evidenceDataUrl: opts.evidenceDataUrl || '',
+        thumbUrl: next.thumbUrl,
+        sizeNote: next.sizeNote,
+        source: next.source,
+        inspectorName: next.inspectorName
+      }, function () { render(); });
+    } else if (opts.evidenceDataUrl) {
       sendEvidencePayload({
         poNumber: sr.id + '-P' + state.final.piece,
         box: state.final.piece,
@@ -1889,6 +2073,26 @@
         state.final.scansByPiece[state.final.piece || 1] = state.final.scans;
       }
     }
+    // Hydrate dari tabel atomik server sr_piece_checks agar kerja paralel 2+ petugas Sample langsung tampil
+    if (sr && Array.isArray(state.srPieceChecks)) {
+      state.srPieceChecks.forEach(function (chk) {
+        if (chk.srId !== sr.id) return;
+        state.final.scansByPiece[chk.pieceNo] = state.final.scansByPiece[chk.pieceNo] || {};
+        state.final.scansByPiece[chk.pieceNo][chk.labelName] = {
+          mode: chk.mode,
+          upc: chk.upc || '',
+          manual: !!chk.manual,
+          visualOk: !!chk.visualOk,
+          photoOk: !!chk.photoOk,
+          photoPath: chk.photoPath || '',
+          thumbUrl: chk.thumbUrl || (chk.photoPath ? ('/' + chk.photoPath) : ''),
+          photoAt: chk.updatedAt || '',
+          sizeNote: chk.sizeNote || '',
+          source: chk.source || 'kamera',
+          inspectorName: chk.inspectorName || ''
+        };
+      });
+    }
     var p = Math.max(1, Math.min(Number(sr && sr.qty) || 1, Number(state.final.piece) || 1));
     state.final.piece = p;
     state.final.scansByPiece[p] = state.final.scansByPiece[p] || {};
@@ -1905,7 +2109,12 @@
       var pScans = store[p] || {};
       var pCheck = R.finalCheck({ buyer: sr.buyer, style: sr.style, color: sr.color, size: sr.size, requiredLabels: sr.requiredLabels, upcBySize: upcMap, requireCameraPhoto: true }, pScans);
       var hasAny = Object.keys(pScans).length > 0;
-      statusByPiece[p] = { pass: pCheck.pass, hasAny: hasAny };
+      var inspectors = [];
+      Object.keys(pScans).forEach(function (k) {
+        var nm = pScans[k] && pScans[k].inspectorName;
+        if (nm && inspectors.indexOf(nm) === -1) inspectors.push(nm);
+      });
+      statusByPiece[p] = { pass: pCheck.pass, hasAny: hasAny, inspector: inspectors[0] || '' };
       if (pCheck.pass) passedCount++;
       else if (firstUnchecked === null) firstUnchecked = p;
     }
@@ -1942,7 +2151,8 @@
       var pst = pieceSum.statusByPiece[pi];
       var pIcon = pst.pass ? '✓' : (pst.hasAny ? '•' : '○');
       var pCls = 'btn sm' + (pi === state.final.piece ? ' primary' : (pst.pass ? ' ok' : ''));
-      piecePills += '<button type="button" class="' + pCls + '" data-act="finalSelectPiece" data-arg="' + pi + '">' + pIcon + ' Potong #' + pi + '</button>';
+      var whoTag = pst.inspector ? (' · ' + esc(pst.inspector.split(' ')[0])) : '';
+      piecePills += '<button type="button" class="' + pCls + '" data-act="finalSelectPiece" data-arg="' + pi + '">' + pIcon + ' Potong #' + pi + whoTag + '</button>';
     }
 
     return (!canFinalAct ? '<div class="notice warn mb"><strong>Mode Lihat Saja:</strong> Sesuai Matriks Hak Akses (PRD 17.3), peran Anda hanya dapat melihat status Pemeriksaan Akhir tanpa melakukan scan/keputusan.</div>' : '') +
@@ -2119,11 +2329,18 @@
         if (!prev.photoOk) { toast('Wajib ambil foto kamera baju + label terlebih dahulu'); return; }
         prev.upc = f.querySelector('input').value.trim();
         prev.manual = true;
+        prev.inspectorName = state.user ? state.user.name : 'Petugas Sample';
         state.final.scans[lbl] = prev;
         var sr = findSr(state.final.srId);
         var res = R.finalCheck({ buyer: sr.buyer, size: sr.size, requiredLabels: [lbl], upcBySize: upcBySizeFor(sr), requireCameraPhoto: true }, state.final.scans);
         beep(res.pass);
-        render();
+        if (state.backendOnline) {
+          postAtomicJson('/api/sr/piece-check', {
+            srId: sr.id, pieceNo: state.final.piece, labelName: lbl,
+            mode: 'BARCODE', upc: prev.upc, manual: true, photoOk: true,
+            inspectorName: prev.inspectorName
+          }, function () { render(); });
+        } else render();
       });
     });
 
@@ -2137,7 +2354,13 @@
           return;
         }
         state.final.scans[lbl].manual = c.checked;
-        render();
+        if (state.backendOnline) {
+          postAtomicJson('/api/sr/piece-check', {
+            srId: state.final.srId, pieceNo: state.final.piece, labelName: lbl,
+            mode: 'BARCODE', manual: c.checked, photoOk: true,
+            inspectorName: state.user ? state.user.name : 'Petugas Sample'
+          }, function () { render(); });
+        } else render();
       });
     });
 
@@ -2153,9 +2376,16 @@
         }
         prev.mode = 'VISUAL';
         prev.visualOk = c.checked;
+        prev.inspectorName = state.user ? state.user.name : 'Petugas Sample';
         state.final.scans[lbl] = prev;
         beep(c.checked);
-        render();
+        if (state.backendOnline) {
+          postAtomicJson('/api/sr/piece-check', {
+            srId: state.final.srId, pieceNo: state.final.piece, labelName: lbl,
+            mode: 'VISUAL', visualOk: c.checked, photoOk: true,
+            inspectorName: prev.inspectorName
+          }, function () { render(); });
+        } else render();
       });
     });
 
@@ -2384,6 +2614,9 @@
     if (canAct('sr', 'release') && s.status === 'Diminta') acts += '<button class="btn primary" data-act="srRelease" data-arg="' + s.id + '">Keluarkan label (titik 2)</button>';
     if (canAct('sr', 'sample') && s.status === 'Label dikeluarkan') acts += '<button class="btn primary" data-act="srReceive" data-arg="' + s.id + '">Konfirmasi terima kantong (titik 3)</button>';
     if (canAct('sr', 'sample') && s.status === 'Diterima sample') acts += '<button class="btn primary" data-act="srAdvance" data-arg="' + s.id + '">Tandai sample selesai dijahit</button>';
+    if (canAct('sr', 'sample') && (s.status === 'Diterima sample' || s.status === 'Sample selesai')) {
+      acts += '<button class="btn warn" data-act="srReqRpl" data-arg="' + s.id + '">↻ Minta Label Pengganti (Cacat)</button>';
+    }
     if ((canAct('sr', 'sample') || canAct('final', 'act')) && s.status === 'Sample selesai') acts += '<button class="btn ok" data-act="srToFinal" data-arg="' + s.id + '">Pemeriksaan akhir (titik 4)</button>';
     if (canAct('sr', 'marketing') && s.status === 'Lulus periksa') {
       acts += '<button class="btn ok" data-act="srDecide" data-arg="' + s.id + '|LULUS">LULUS · kirim ke buyer</button>' +
@@ -2485,9 +2718,41 @@
           '<div class="small"><strong>Reviewer / Buyer:</strong> ' + esc(s.buyerFeedback.reviewer) + ' · <strong>Tanggal:</strong> ' + esc(s.buyerFeedback.date) + '</div>' +
           (s.buyerFeedback.comment ? '<div class="small mt"><strong>Komentar Buyer:</strong> ' + esc(s.buyerFeedback.comment) + '</div>' : '') +
           (s.buyerFeedback.status === 'Rejected' && canAct('sr', 'marketing') ? '<div class="mt"><button class="btn sm primary" data-act="srNextRound" data-arg="' + esc(s.id) + '">↻ Buat Sample Request Round #' + ((s.submissionRound || 1) + 1) + '</button></div>' : '') +
-          '</div>'
+      (s.buyerFeedback && s.buyerFeedback.status === 'Approved' && can('production') ?
+        (function () {
+          var existingProd = (state.productionOrders || []).filter(function (p) { return p.jobCode === s.jobCode; })[0];
+          return existingProd
+            ? '<div class="mt"><button class="btn sm ok" data-act="openProd" data-arg="' + esc(existingProd.id) + '">🏭 Buka Monitoring Produksi (' + esc(existingProd.id) + ') →</button></div>'
+            : (canAct('production', 'manage') ? '<div class="mt"><button class="btn sm primary" data-act="startProdFromSr" data-arg="' + esc((s.jobCode || '') + '|' + s.id) + '">🏭 Aktifkan Monitoring Produksi Massal</button></div>' : '');
+        })()
+      : '') +
+      '</div>'
         : '<div class="notice warn mt"><strong>Menunggu Respon Buyer:</strong> Sample sudah terkirim. Setelah ada kabar dari buyer (<em>Approved / Rejected</em>), catat lewat tombol <strong>Catat Respon Buyer</strong>.</div>')
       : '') +
+      (function () {
+        var rpls = (state.srReplacements || []).filter(function (r) { return r.srId === s.id; });
+        if (!rpls.length) return '';
+        var totalExtra = rpls.filter(function (r) { return r.status !== 'Ditolak'; }).reduce(function (a, r) { return a + (Number(r.qtyReplace) || 0); }, 0);
+        var scrapPct = s.qty ? ((totalExtra / s.qty) * 100).toFixed(0) : '0';
+        return '<div class="card mt" style="background:#fffbeb;border-color:#fcd34d">' +
+          '<div class="row between mb" style="gap:6px;flex-wrap:wrap"><h3 style="margin:0">↻ Penggantian Label Sample / Re-issue (' + rpls.length + ')</h3>' +
+          '<span class="badge warn">Awal ' + s.qty + ' + Penggantian ' + totalExtra + ' = ' + (s.qty + totalExtra) + ' pcs (Scrap ' + scrapPct + '%)</span></div>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Tiket</th><th>Label &amp; Qty</th><th>Alasan &amp; Bukti Cacat</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
+          rpls.map(function (r) {
+            var badgeCls = r.status === 'Diterima Sample' ? 'ok' : (r.status === 'Ditolak' ? 'ng' : (r.status === 'Dikeluarkan Gudang' ? 'info' : 'warn'));
+            return '<tr><td><strong>' + esc(r.id) + '</strong><div class="small muted">' + esc(r.requestedBy) + ' · ' + esc(r.requestedAt) + '</div></td>' +
+              '<td><strong>' + r.qtyReplace + ' pcs</strong><div class="small muted">' + esc((r.labels || []).join(', ')) + '</div></td>' +
+              '<td class="small"><strong>' + esc(r.reason) + '</strong>' + (r.notes ? ' — ' + esc(r.notes) : '') +
+              (r.defectPhotoPath ? '<div class="mt" style="margin-top:4px"><a href="/' + esc(r.defectPhotoPath) + '" target="_blank" rel="noopener">📷 Lihat Foto Bukti Cacat</a></div>' : '') + '</td>' +
+              '<td><span class="badge ' + badgeCls + '">' + esc(r.status) + '</span>' +
+              (r.issuedBy ? '<div class="small muted">Gudang: ' + esc(r.issuedBy) + '</div>' : '') +
+              (r.receivedBy ? '<div class="small muted">Terima: ' + esc(r.receivedBy) + '</div>' : '') + '</td>' +
+              '<td><div class="row" style="gap:4px;flex-wrap:wrap">' +
+              (canAct('sr', 'release') && r.status === 'Diminta' ? '<button class="btn sm primary" data-act="srIssueRpl" data-arg="' + esc(r.id) + '">Verifikasi &amp; Keluarkan</button><button class="btn sm ng" data-act="srRejectRpl" data-arg="' + esc(r.id) + '">Tolak</button>' : '') +
+              (canAct('sr', 'sample') && r.status === 'Dikeluarkan Gudang' ? '<button class="btn sm ok" data-act="srReceiveRpl" data-arg="' + esc(r.id) + '">✓ Konfirmasi Terima</button>' : '') +
+              '</div></td></tr>';
+          }).join('') + '</tbody></table></div></div>';
+      })() +
       '<div class="row mt" style="gap:6px;flex-wrap:wrap">' + (acts || '<span class="small muted">Tidak ada tindakan untuk peran/hak akses Anda pada status ini.</span>') + '</div>' +
       '<h3 class="mt">Jejak serah terima (S-07)</h3><ul class="small">' + s.history.map(function (h) {
         return '<li><strong>' + esc(h.status) + '</strong> · ' + esc(h.by) + ' · ' + esc(h.at) + (h.note ? ' · ' + esc(h.note) : '') + '</li>';
@@ -4533,6 +4798,13 @@
       '<label class="field"><span>Eskalasi TAHAN (hari, D-06)</span><input type="number" id="stEsc" min="1" value="' + s.escalationDays + '"></label>' +
       '<label class="field"><span>Toleransi jumlah (%, V-10)</span><input type="number" id="stTol" min="0" step="0.5" value="' + s.qtyTolerancePct + '"></label>' +
       '<label class="field"><span>Sesi berakhir (menit)</span><input type="number" id="stSes" min="5" value="' + s.sessionMinutes + '"></label>' +
+      '<div style="grid-column:1/-1;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px">' +
+      '<div class="small" style="font-weight:700;margin-bottom:8px">🔍 Konfigurasi Mode Pemeriksaan QC Produksi (UI-11) — Aktifkan keduanya atau salah satu</div>' +
+      '<div class="grid g3" style="gap:10px">' +
+      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcScanner"' + (s.qcEnableScanner !== false ? ' checked' : '') + '><span>🔫 Aktifkan Barcode Scanner (USB / Bluetooth)</span></label>' +
+      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcCamera"' + (s.qcEnableCamera !== false ? ' checked' : '') + '><span>📷 Aktifkan Kamera (Live / Foto)</span></label>' +
+      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcPhotoPass"' + (s.qcRequirePhotoPass === true ? ' checked' : '') + '><span>📸 Wajib foto kamera pada setiap PASS (NG selalu wajib foto)</span></label>' +
+      '</div></div>' +
       '<div><button class="btn primary" type="submit">Simpan parameter</button></div></form>' +
       '<div class="row between mt"><h3>Daftar Adapter Buyer & Jenis Label (M-11, M-12)</h3>' +
       '<button class="btn primary sm" type="button" data-act="newAdapter">+ Tambah Buyer & Jenis Label</button></div>' +
@@ -4564,12 +4836,22 @@
     if (sf) sf.addEventListener('submit', function (e) {
       e.preventDefault();
       var s = state.settings;
+      var enScan = document.getElementById('stQcScanner') ? document.getElementById('stQcScanner').checked : true;
+      var enCam = document.getElementById('stQcCamera') ? document.getElementById('stQcCamera').checked : true;
+      if (!enScan && !enCam) {
+        toast('Minimal 1 metode scan QC (Barcode Scanner atau Kamera) harus diaktifkan!');
+        return;
+      }
       s.retentionYears = Number(document.getElementById('stRet').value);
       s.escalationDays = Number(document.getElementById('stEsc').value);
       s.qtyTolerancePct = Number(document.getElementById('stTol').value);
       s.sessionMinutes = Number(document.getElementById('stSes').value);
-      logAudit('Mengubah parameter sistem', 'Pengaturan');
-      toast('Parameter disimpan');
+      s.qcEnableScanner = enScan;
+      s.qcEnableCamera = enCam;
+      s.qcRequirePhotoPass = document.getElementById('stQcPhotoPass') ? document.getElementById('stQcPhotoPass').checked : false;
+      logAudit('Mengubah parameter sistem & mode QC', 'Pengaturan');
+      render();
+      toast('Parameter sistem & konfigurasi QC disimpan');
     });
     app.querySelectorAll('[data-aql-level]').forEach(function (el) {
       el.addEventListener('change', function () { state.settings.aql[+el.getAttribute('data-aql-level')].level = el.value; logAudit('Mengubah AQL', state.settings.aql[+el.getAttribute('data-aql-level')].buyer); });
@@ -4658,11 +4940,36 @@
     var rTab = state.reportTab || 'receipts';
     var rows = filteredReceipts();
     var srRows = state.srs || [];
+    var prodRows = state.productionOrders || [];
     var tabsHtml = '<div class="tabs mb">' +
-      '<button type="button" class="tab' + (rTab === 'receipts' ? ' active' : '') + '" data-act="reportTab" data-arg="receipts">📦 Laporan Penerimaan Gudang (' + state.receipts.length + ')</button>' +
-      '<button type="button" class="tab' + (rTab === 'srs' ? ' active' : '') + '" data-act="reportTab" data-arg="srs">✈️ Laporan Sample Request &amp; RWBILL (' + srRows.length + ')</button>' +
+      '<button type="button" class="tab' + (rTab === 'receipts' ? ' active' : '') + '" data-act="reportTab" data-arg="receipts">📦 Penerimaan Gudang (' + state.receipts.length + ')</button>' +
+      '<button type="button" class="tab' + (rTab === 'srs' ? ' active' : '') + '" data-act="reportTab" data-arg="srs">✈️ Sample Request &amp; RWBILL (' + srRows.length + ')</button>' +
+      '<button type="button" class="tab' + (rTab === 'prodqc' ? ' active' : '') + '" data-act="reportTab" data-arg="prodqc">🏭 Produksi &amp; QC (' + prodRows.length + ')</button>' +
       '<button type="button" class="tab' + (rTab === 'audit' ? ' active' : '') + '" data-act="reportTab" data-arg="audit">🛡 Log Audit (' + state.audit.length + ')</button>' +
       '</div>';
+
+    if (rTab === 'prodqc') {
+      return tabsHtml + '<div class="card">' +
+        '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Laporan Rekonsiliasi Produksi Massal, Issuing Label, &amp; QC</h2>' +
+        '<div class="row" style="gap:6px"><button class="btn primary sm" type="button" data-act="exportProdQcCsv">Ekspor Produksi &amp; QC (CSV)</button><button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button></div></div>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID Produksi</th><th>Job / Buyer / Style</th><th>Status</th><th>Acuan Approval</th><th>Issuing Line</th><th>Re-issue / Scrap</th><th>QC PASS</th><th>QC NG</th></tr></thead><tbody>' +
+        (prodRows.length ? prodRows.map(function (pr) {
+          var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
+          var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+          var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+          var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
+          var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
+          var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
+          return '<tr><td><strong>' + esc(pr.id) + '</strong><div class="small muted">' + esc(pr.startedAt) + '</div></td>' +
+            '<td><strong>' + esc(pr.jobCode) + '</strong> · ' + esc(pr.buyer) + '<div class="small muted">' + esc(pr.style) + ' · Target ' + Number(pr.targetQty || 0).toLocaleString('id-ID') + ' pcs</div></td>' +
+            '<td><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : (pr.status === 'QC Selesai' ? 'info' : 'warn')) + '">' + esc(pr.status) + '</span></td>' +
+            '<td class="small">' + (pr.approvedSrId ? '<span class="badge ok">✓ ' + esc(pr.approvedSrId) + '</span>' : '<span class="badge warn">Override: ' + esc(pr.overrideNote || '-') + '</span>') + '</td>' +
+            '<td><strong>' + bulkOut.toLocaleString('id-ID') + '</strong> pcs</td>' +
+            '<td>' + (scrapOut > 0 ? '<span class="badge warn">' + scrapOut.toLocaleString('id-ID') + ' pcs</span>' : '0') + '</td>' +
+            '<td><span class="badge ok">' + qPass.toLocaleString('id-ID') + '</span></td>' +
+            '<td>' + (qNg > 0 ? '<span class="badge ng">' + qNg.toLocaleString('id-ID') + '</span>' : '<span class="badge">0</span>') + '</td></tr>';
+        }).join('') : '<tr><td colspan="8" class="muted">Belum ada order produksi massal aktif.</td></tr>') + '</tbody></table></div></div>';
+    }
 
     if (rTab === 'srs') {
       return tabsHtml + '<div class="card">' +
@@ -4739,6 +5046,811 @@
     logAudit('Ekspor laporan Sample & RWBILL CSV', rows.length + ' baris');
   }
 
+  function exportProdQcCsv() {
+    var rows = state.qcScans || [];
+    var head = ['ID', 'Waktu', 'ID Produksi', 'Job', 'Buyer', 'Style', 'Pos QC', 'Line', 'Karton', 'Kode Barcode', 'Warna', 'Ukuran', 'Hasil', 'Alasan NG', 'Operator QC'];
+    var csv = [head].concat(rows.map(function (q) {
+      return [q.id, q.createdAt, q.prodId, q.jobCode, q.buyer, q.style, q.station, q.lineName, q.cartonNo || '', q.scannedCode || 'VISUAL', q.matchedColor || q.expectedColor || '', q.matchedSize || q.expectedSize || '', q.result, q.failReason || '', q.operatorName];
+    })).map(function (line) { return line.map(function (c) { return '"' + String(c === undefined || c === null ? '' : c).replace(/"/g, '""') + '"'; }).join(';'); }).join('\r\n');
+    var blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'laporan-produksi-qc-' + today() + '.csv';
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    logAudit('Ekspor laporan Produksi & QC CSV', rows.length + ' baris');
+  }
+
+  // ------------------------------------------------------------------ PILAR B: MODAL PENGGANTIAN LABEL SAMPLE (RE-ISSUE · WAJIB FOTO CACAT)
+  function srRequestReplacementModal(srId) {
+    var s = findSr(srId);
+    if (!s) return;
+    if (!canAct('sr', 'sample')) { toast('Hanya Bagian Sample yang dapat mengajukan penggantian label.'); return; }
+    var defectDataUrl = '';
+    var defectFileName = '';
+    modal('<h2>↻ Minta Penggantian Label Sample (Cacat/Reject)</h2>' +
+      '<div class="notice warn small mb"><strong>' + esc(s.id) + '</strong> · ' + esc(s.buyer) + ' · <strong>' + esc(s.style) + '</strong> · ' + esc(s.color) + ' · Ukuran <strong>' + esc(s.size) + '</strong> (Order Sample: ' + s.qty + ' pcs).<br><strong>Kebijakan Wajib:</strong> Foto bukti baju/label yang rusak WAJIB dilampirkan sebelum diajukan ke Gudang.</div>' +
+      '<form id="srRplForm" class="grid">' +
+      '<div class="field"><span>Pilih Komponen Label / Hangtag yang Diminta Ulang</span><div class="grid g2" style="gap:6px;margin-top:4px">' +
+      (s.requiredLabels || []).map(function (lbl) {
+        return '<label class="row small" style="gap:6px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;cursor:pointer"><input type="checkbox" name="rplLbl" value="' + esc(lbl) + '" checked><span>' + esc(lbl) + '</span></label>';
+      }).join('') + '</div></div>' +
+      '<div class="grid g2">' +
+      '<label class="field"><span>Jumlah Baju / Label Pengganti (pcs)</span><input type="number" id="rplQty" min="1" max="' + Math.max(10, (Number(s.qty) || 1) * 2) + '" value="1" required></label>' +
+      '<label class="field"><span>Alasan Cacat / Reject</span><select id="rplReason" required>' +
+      '<option value="Salah Jahit / Defect Baju">Salah Jahit / Defect Baju</option>' +
+      '<option value="Label Robek / Terpotong">Label Robek / Terpotong</option>' +
+      '<option value="Salah Pasang Posisi / Ukuran">Salah Pasang Posisi / Ukuran</option>' +
+      '<option value="Noda / Rusak Mesin / Setrika">Noda / Rusak Mesin / Setrika</option>' +
+      '<option value="Lainnya">Lainnya</option>' +
+      '</select></label></div>' +
+      '<label class="field"><span>Catatan Tambahan (opsional)</span><input type="text" id="rplNotes" placeholder="mis. 2 pcs jahitan kerah meleset, perlu label baru"></label>' +
+      '<div class="field"><span>📷 Foto Bukti Baju / Label Rusak <strong style="color:var(--ng)">(WAJIB)</strong></span>' +
+      '<input type="file" id="rplDefectPhoto" accept="image/*" capture="environment" required>' +
+      '<div id="rplPhotoPreview" class="small muted mt" style="margin-top:6px">Belum ada foto dipilih.</div></div>' +
+      '<div class="row mt"><button class="btn primary" type="submit" id="rplSubmitBtn">Kirim Permintaan ke Gudang</button><button class="btn" type="button" data-act="closeModal">Batal</button></div>' +
+      '</form>', { wide: true });
+
+    var photoInp = document.getElementById('rplDefectPhoto');
+    var prevBox = document.getElementById('rplPhotoPreview');
+    if (photoInp) {
+      photoInp.addEventListener('change', function () {
+        var f = photoInp.files && photoInp.files[0];
+        if (!f) { defectDataUrl = ''; prevBox.textContent = 'Belum ada foto dipilih.'; return; }
+        defectFileName = f.name;
+        prevBox.textContent = 'Memproses & mengompres foto bukti…';
+        compressEvidenceImage(f, { maxDim: 1600, quality: 0.84 }).then(function (res) {
+          defectDataUrl = res.dataUrl || '';
+          if (defectDataUrl) {
+            prevBox.innerHTML = '<div class="row" style="gap:8px;align-items:center"><img src="' + defectDataUrl + '" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border)"><span class="badge ok">✓ Foto bukti siap (' + esc(res.sizeNote || f.name) + ')</span></div>';
+          }
+        });
+      });
+    }
+
+    document.getElementById('srRplForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var labels = Array.prototype.slice.call(document.querySelectorAll('[name=rplLbl]:checked')).map(function (c) { return c.value; });
+      if (!labels.length) { toast('Pilih minimal 1 label yang diminta.'); return; }
+      if (!defectDataUrl) { toast('Foto bukti baju/label yang rusak WAJIB dilampirkan!'); return; }
+      var btn = document.getElementById('rplSubmitBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Mengirim ke Gudang…'; }
+      postAtomicJson('/api/sr/replacement/create', {
+        srId: s.id,
+        qtyReplace: Number(document.getElementById('rplQty').value) || 1,
+        labels: labels,
+        reason: document.getElementById('rplReason').value,
+        notes: document.getElementById('rplNotes').value.trim(),
+        defectPhotoDataUrl: defectDataUrl,
+        defectPhotoName: defectFileName,
+        byUser: state.user ? state.user.name : 'Sample'
+      }, function (res) {
+        closeModal();
+        render();
+        toast('Permintaan penggantian ' + res.id + ' berhasil dikirim ke Gudang!');
+      }, function (err) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Kirim Permintaan ke Gudang'; }
+        toast(err);
+      });
+    });
+  }
+
+  function srIssueReplacementModal(rplId) {
+    if (!canAct('sr', 'release')) { toast('Hanya Petugas Gudang yang dapat mengeluarkan label pengganti.'); return; }
+    var r = (state.srReplacements || []).filter(function (x) { return x.id === rplId; })[0];
+    if (!r) return;
+    var s = findSr(r.srId);
+    if (!s) return;
+    var upcMap = upcBySizeFor(s);
+    var expected = upcMap[s.size] || '';
+    var lbls = r.labels || [];
+    modal('<h2>📦 Verifikasi &amp; Keluarkan Label Pengganti · ' + esc(r.id) + '</h2>' +
+      '<div class="notice small mb"><strong>' + esc(s.id) + '</strong> · ' + esc(s.buyer) + ' · <strong>' + esc(s.style) + '</strong> · ' + esc(s.color) + ' · Ukuran <strong>' + esc(s.size) + '</strong> · Qty Pengganti: <strong>' + r.qtyReplace + ' pcs</strong><br>' +
+      'Alasan Cacat: <strong>' + esc(r.reason) + '</strong>' + (r.defectPhotoPath ? ' · <a href="/' + esc(r.defectPhotoPath) + '" target="_blank">📷 Lihat Foto Bukti Cacat</a>' : '') + '</div>' +
+      '<form id="rplIssueForm" class="grid">' +
+      lbls.map(function (lbl, idx) {
+        var isBc = R.isBarcodeLabelType(lbl, undefined, s.buyer);
+        var validCodes = validReleaseCodesForLabel(s, lbl, expected);
+        if (!isBc) {
+          return '<label class="visual-check-item"><input type="checkbox" name="rplVis" value="' + esc(lbl) + '" required><span><strong>' + esc(lbl) + '</strong> (Visual Non-Barcode) — ' + r.qtyReplace + ' pcs sudah dicek &amp; disiapkan</span></label>';
+        }
+        return '<label class="field"><span><strong>' + esc(lbl) + '</strong> (Wajib Scan/Ketik UPC · ' + r.qtyReplace + ' pcs · Acuan: <code>' + esc(validCodes.join(' / ') || expected || '-') + '</code>)</span>' +
+          '<input type="text" data-rpl-upc="' + idx + '" data-rpl-lbl="' + esc(lbl) + '" placeholder="Tembak scanner / ketik barcode ' + esc(validCodes[0] || expected) + '" required></label>';
+      }).join('') +
+      '<div class="row mt"><button class="btn primary" type="submit">✓ Verifikasi &amp; Keluarkan ' + r.qtyReplace + ' pcs</button><button class="btn" type="button" data-act="closeModal">Batal</button></div>' +
+      '</form>');
+
+    var firstInp = document.querySelector('[data-rpl-upc="0"]');
+    if (firstInp) firstInp.focus();
+
+    document.getElementById('rplIssueForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var scans = {};
+      var bad = null;
+      document.querySelectorAll('[data-rpl-upc]').forEach(function (inp) {
+        var lbl = inp.getAttribute('data-rpl-lbl');
+        var code = R.normalizeBarcode(inp.value);
+        var validCodes = validReleaseCodesForLabel(s, lbl, expected);
+        if (!R.isValidSupportedBarcode(code, true) || (validCodes.length && validCodes.indexOf(code) === -1)) {
+          bad = lbl + ': barcode "' + code + '" tidak sesuai target (' + (validCodes.join(' / ') || expected) + ')';
+        }
+        scans[lbl] = code;
+      });
+      if (bad) { beep(false); toast('GAGAL VERIFIKASI — ' + bad); return; }
+      beep(true);
+      postAtomicJson('/api/sr/replacement/issue', {
+        replacementId: r.id,
+        verifiedScans: scans,
+        byUser: state.user ? state.user.name : 'Gudang'
+      }, function () {
+        closeModal();
+        render();
+        toast('Label pengganti ' + r.id + ' (' + r.qtyReplace + ' pcs) berhasil dikeluarkan & terverifikasi!');
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ UI-10 Produksi Massal & Issuing Label
+  function computeJobStockRows(jobCode) {
+    var jobPos = (state.pos || []).filter(function (p) { return p.jobCode === jobCode; });
+    var issList = (state.labelIssuances || []).filter(function (i) { return i.jobCode === jobCode; });
+    var jobSrs = (state.srs || []).filter(function (s) { return s.jobCode === jobCode; });
+    var rows = [];
+    jobPos.forEach(function (po) {
+      var received = (state.receipts || []).some(function (r) { return r.poNumber === po.poNumber && r.decision === 'TERIMA'; });
+      (po.items || []).forEach(function (it) {
+        var col = it.color || po.color || '-';
+        var sz = it.size || 'ALL';
+        var orderQty = Number(it.qty) || 0;
+        var sampleQty = jobSrs.filter(function (s) {
+          var colMatch = !s.color || String(s.color).toUpperCase() === String(col).toUpperCase() || String(col).toUpperCase().indexOf(String(s.color).toUpperCase()) !== -1;
+          var szMatch = sz === 'ALL' || R.normalizeSize(s.size) === R.normalizeSize(sz);
+          return colMatch && szMatch && s.status !== 'Diminta';
+        }).reduce(function (a, s) {
+          var extra = (state.srReplacements || []).filter(function (r) { return r.srId === s.id && r.status !== 'Ditolak' && r.status !== 'Diminta'; })
+            .reduce(function (x, r) { return x + (Number(r.qtyReplace) || 0); }, 0);
+          return a + (Number(s.qty) || 0) + extra;
+        }, 0);
+        var relIss = issList.filter(function (li) {
+          return li.poNumber === po.poNumber && String(li.color).toUpperCase() === String(col).toUpperCase() && R.normalizeSize(li.size) === R.normalizeSize(sz);
+        });
+        var lineOut = relIss.filter(function (li) { return li.issueType === 'BULK_ISSUE'; }).reduce(function (a, li) { return a + (Number(li.qty) || 0); }, 0);
+        var lineScrap = relIss.filter(function (li) { return li.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, li) { return a + (Number(li.qty) || 0); }, 0);
+        var retIn = relIss.filter(function (li) { return li.issueType === 'RETURN_LEFTOVER'; }).reduce(function (a, li) { return a + (Number(li.qty) || 0); }, 0);
+        var stockIn = received ? orderQty : 0;
+        var remain = stockIn - sampleQty - lineOut - lineScrap + retIn;
+        rows.push({
+          poNumber: po.poNumber, labelType: po.labelType, hasBarcode: R.isBarcodeLabelType(po.labelType, po.hasBarcode, po.buyer),
+          color: col, size: sz, upc: it.upc || it.caseUpc || '', received: received,
+          orderQty: orderQty, sampleQty: sampleQty, lineOut: lineOut, lineScrap: lineScrap, retIn: retIn, remain: remain
+        });
+      });
+    });
+    return rows;
+  }
+
+  function viewProduction() {
+    var prods = state.productionOrders || [];
+    var jobsMap = {};
+    (state.pos || []).forEach(function (p) {
+      if (!p.jobCode) return;
+      if (!jobsMap[p.jobCode]) jobsMap[p.jobCode] = { jobCode: p.jobCode, buyer: p.buyer, style: p.style, pos: [] };
+      jobsMap[p.jobCode].pos.push(p);
+    });
+    var unstartedJobs = Object.keys(jobsMap).filter(function (jc) {
+      return !prods.some(function (pr) { return pr.jobCode === jc; });
+    }).map(function (jc) { return jobsMap[jc]; });
+
+    if (!state.prodSelected || !prods.some(function (p) { return p.id === state.prodSelected; })) {
+      state.prodSelected = prods.length ? prods[0].id : null;
+    }
+    var activeProd = prods.filter(function (p) { return p.id === state.prodSelected; })[0] || null;
+    var canManageProd = canAct('production', 'manage') || role() === 'admin' || role() === 'marketing';
+    var canIssue = canAct('production', 'issue') || canManageProd;
+
+    var startCards = unstartedJobs.length ?
+      '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">🚦 Job Siap Aktivasi Produksi Massal</h2><span class="small muted">Default memerlukan Sample Approved by Buyer · Tersedia opsi Override untuk Marketing/Admin</span></div>' +
+      '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Job &amp; Buyer</th><th>Style</th><th>Status Approval Sample</th><th>Aksi</th></tr></thead><tbody>' +
+      unstartedJobs.map(function (j) {
+        var approvedSr = (state.srs || []).filter(function (s) {
+          return (s.jobCode === j.jobCode || s.style === j.style) && s.buyerFeedback && s.buyerFeedback.status === 'Approved';
+        })[0];
+        return '<tr><td><strong>' + esc(j.jobCode) + '</strong> · ' + esc(j.buyer) + '</td><td><strong>' + esc(j.style) + '</strong> (' + j.pos.length + ' VPO)</td>' +
+          '<td>' + (approvedSr
+            ? '<span class="badge ok">✓ Sample Approved (' + esc(approvedSr.id) + ')</span>'
+            : '<span class="badge warn">Belum ada Sample Approved by Buyer</span>') + '</td>' +
+          '<td>' + (canManageProd
+            ? (approvedSr
+              ? '<button class="btn sm ok" data-act="startProdFromSr" data-arg="' + esc(j.jobCode + '|' + approvedSr.id) + '">🏭 Mulai Monitoring Produksi</button>'
+              : '<button class="btn sm warn" data-act="openStartProdOverride" data-arg="' + esc(j.jobCode) + '">⚠ Mulai (Override dengan Catatan)</button>')
+            : '<span class="small muted">Menunggu Marketing/Admin</span>') + '</td></tr>';
+      }).join('') + '</tbody></table></div></div>' : '';
+
+    var detailHtml = '';
+    if (activeProd) {
+      var stockRows = computeJobStockRows(activeProd.jobCode);
+      var issRows = (state.labelIssuances || []).filter(function (i) { return i.prodId === activeProd.id; });
+      var qcRows = (state.qcScans || []).filter(function (q) { return q.prodId === activeProd.id; });
+      var totalPass = qcRows.filter(function (q) { return q.result === 'PASS'; }).length;
+      var totalNg = qcRows.filter(function (q) { return q.result === 'NG'; }).length;
+      var totalLineOut = issRows.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var totalLineScrap = issRows.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+
+      detailHtml = '<div class="card">' +
+        '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+        '<div><h2 style="margin:0">' + esc(activeProd.id) + ' · Job ' + esc(activeProd.jobCode) + ' (' + esc(activeProd.buyer) + ')</h2>' +
+        '<div class="small muted">Style <strong>' + esc(activeProd.style) + '</strong> · Target ' + Number(activeProd.targetQty || 0).toLocaleString('id-ID') + ' pcs · ' +
+        (activeProd.approvedSrId ? '<span class="badge ok">✓ Ref. ' + esc(activeProd.approvedSrId) + ' Approved</span>' : '<span class="badge warn">⚠ Override: ' + esc(activeProd.overrideNote) + '</span>') + '</div></div>' +
+        '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+        (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' +
+          '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
+          '<button class="btn sm" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|RETURN_LEFTOVER') + '">↩ Retur Sisa</button>' : '') +
+        (can('qc') ? '<button class="btn sm ok" data-act="openQcForProd" data-arg="' + esc(activeProd.id) + '">🔍 Buka Pos QC →</button>' : '') +
+        '</div></div>' +
+        '<div class="grid g4 mb" style="gap:10px">' +
+        kpi(totalLineOut.toLocaleString('id-ID'), 'Label Keluar ke Line') +
+        kpi(totalLineScrap.toLocaleString('id-ID'), 'Penggantian / Scrap Line') +
+        kpi(totalPass.toLocaleString('id-ID'), 'Lolos Scan QC (PASS)') +
+        kpi(totalNg.toLocaleString('id-ID'), 'Temuan QC (NG / Reject)') +
+        '</div>' +
+        (canManageProd ? '<div class="row mb" style="gap:6px;align-items:center"><span class="small muted">Ubah status order:</span>' +
+          ['Berjalan', 'QC Selesai', 'Tutup / Ekspor'].map(function (st) {
+            return '<button class="btn sm' + (activeProd.status === st ? ' primary' : '') + '" data-act="setProdStatus" data-arg="' + esc(activeProd.id + '|' + st) + '">' + esc(st) + '</button>';
+          }).join('') + '</div>' : '') +
+        '<h3 class="mt">📊 Saldo Stok Label Gudang per VPO &amp; Ukuran (Titik 5)</h3>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>VPO &amp; Jenis Label</th><th>Warna · Ukuran</th><th>UPC</th><th>Order PO</th><th>Sample (+RPL)</th><th>Keluar Line</th><th>Scrap Line</th><th>Retur</th><th>Sisa Stok</th></tr></thead><tbody>' +
+        stockRows.map(function (r) {
+          return '<tr><td><strong>' + esc(r.poNumber) + '</strong><div class="small muted">' + esc(r.labelType) + '</div></td>' +
+            '<td>' + esc(r.color) + ' · <strong>' + esc(r.size) + '</strong></td>' +
+            '<td class="small">' + (r.upc ? '<code>' + esc(r.upc) + '</code>' : '<span class="muted">Visual</span>') + '</td>' +
+            '<td>' + r.orderQty.toLocaleString('id-ID') + (r.received ? '' : ' <span class="badge warn">Belum terima</span>') + '</td>' +
+            '<td>' + r.sampleQty.toLocaleString('id-ID') + '</td>' +
+            '<td><strong>' + r.lineOut.toLocaleString('id-ID') + '</strong></td>' +
+            '<td>' + (r.lineScrap ? '<span class="badge warn">' + r.lineScrap + '</span>' : '0') + '</td>' +
+            '<td>' + r.retIn + '</td>' +
+            '<td><span class="badge ' + (r.remain < 0 ? 'ng' : 'ok') + '">' + r.remain.toLocaleString('id-ID') + '</span></td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<h3 class="mt">📋 Riwayat Pengeluaran / Penggantian / Retur Label (' + issRows.length + ')</h3>' +
+        (issRows.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Jenis</th><th>Line</th><th>VPO · Warna · Ukuran</th><th>Qty</th><th>Verifikasi Barcode</th><th>Petugas / Penerima</th></tr></thead><tbody>' +
+          issRows.map(function (li) {
+            var tBadge = li.issueType === 'LINE_REPLACEMENT' ? '<span class="badge warn">Penggantian Line</span>' : (li.issueType === 'RETURN_LEFTOVER' ? '<span class="badge info">Retur Sisa</span>' : '<span class="badge ok">Issuing Bulk</span>');
+            return '<tr><td class="small">' + esc(li.createdAt) + '</td><td>' + tBadge + (li.reason ? '<div class="small muted">' + esc(li.reason) + '</div>' : '') + '</td><td><strong>' + esc(li.lineName) + '</strong></td>' +
+              '<td>' + esc(li.poNumber) + '<div class="small muted">' + esc(li.color) + ' · <strong>' + esc(li.size) + '</strong></div></td>' +
+              '<td><strong>' + Number(li.qty).toLocaleString('id-ID') + '</strong></td>' +
+              '<td class="small">' + (li.scannedUpc ? '<code>' + esc(li.scannedUpc) + '</code> <span class="badge ok">✓</span>' : '<span class="muted">Visual</span>') + '</td>' +
+              '<td class="small">' + esc(li.issuedBy) + (li.receivedBy ? ' → ' + esc(li.receivedBy) : '') + '</td></tr>';
+          }).join('') + '</tbody></table></div>' : '<p class="small muted">Belum ada pengeluaran label ke line produksi.</p>') +
+        '</div>';
+    }
+
+    return startCards +
+      (prods.length ?
+        '<div class="sr-master-detail">' +
+        '<div class="card"><h2 style="margin:0 0 10px">Order Produksi Aktif (' + prods.length + ')</h2><div class="grid" style="gap:8px">' +
+        prods.map(function (pr) {
+          var sel = pr.id === state.prodSelected;
+          return '<button type="button" class="card" data-act="openProd" data-arg="' + esc(pr.id) + '" style="text-align:left;cursor:pointer;padding:10px 12px;border-color:' + (sel ? 'var(--primary)' : 'var(--border)') + ';background:' + (sel ? '#eff6ff' : '#fff') + '">' +
+            '<div class="row between"><strong>' + esc(pr.id) + ' · Job ' + esc(pr.jobCode) + '</strong><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : 'info') + '">' + esc(pr.status) + '</span></div>' +
+            '<div class="small muted mt" style="margin-top:4px">' + esc(pr.buyer) + ' · <strong>' + esc(pr.style) + '</strong></div>' +
+            '<div class="small muted">' + (pr.approvedSrId ? '✓ Approved: ' + esc(pr.approvedSrId) : '⚠ Override') + '</div></button>';
+        }).join('') + '</div></div>' + detailHtml + '</div>'
+      : '<div class="card"><p class="muted">Belum ada order produksi massal yang diaktifkan. Pilih Job di atas setelah Sample Request mendapat status <strong>Approved by Buyer</strong> (atau gunakan Override Marketing/Admin).</p></div>');
+  }
+
+  function openStartProdOverrideModal(jobCode) {
+    modal('<h2>⚠ Mulai Monitoring Produksi Massal (Override)</h2>' +
+      '<div class="notice warn small mb">Job <strong>' + esc(jobCode) + '</strong> belum memiliki Sample Request dengan status <strong>Approved by Buyer</strong>.<br>Anda dapat tetap mengaktifkan monitoring produksi dengan mencantumkan <strong>Catatan Alasan Override</strong> (akan tercatat permanen di Log Audit).</div>' +
+      '<form id="prodOvrForm" class="grid">' +
+      '<label class="field"><span>Catatan Alasan Override <strong style="color:var(--ng)">(Wajib)</strong></span><textarea id="ovrNote" rows="3" placeholder="mis. Approval email buyer diterima verbal/urgent shipment schedule, form resmi menyusul" required></textarea></label>' +
+      '<div class="row mt"><button class="btn warn" type="submit">✓ Aktifkan Produksi dengan Override</button><button class="btn" type="button" data-act="closeModal">Batal</button></div></form>');
+    document.getElementById('prodOvrForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var note = document.getElementById('ovrNote').value.trim();
+      if (!note) { toast('Catatan alasan override wajib diisi.'); return; }
+      postAtomicJson('/api/production/start', {
+        jobCode: jobCode,
+        overrideNote: note,
+        byUser: state.user ? state.user.name : 'Marketing'
+      }, function (res) {
+        state.prodSelected = res.id;
+        closeModal();
+        render();
+        toast('Order Produksi ' + res.id + ' aktif (Override tercatat di audit).');
+      });
+    });
+  }
+
+  function openIssueLabelModal(prodId, issueType) {
+    var prod = (state.productionOrders || []).filter(function (p) { return p.id === prodId; })[0];
+    if (!prod) return;
+    var jobPos = (state.pos || []).filter(function (p) { return p.jobCode === prod.jobCode; });
+    if (!jobPos.length) return;
+    var titleMap = {
+      BULK_ISSUE: '📦 Keluarkan Label Gudang → Line Produksi',
+      LINE_REPLACEMENT: '↻ Penggantian Label Rusak di Line (Scrap)',
+      RETURN_LEFTOVER: '↩ Retur Sisa Label dari Line → Gudang'
+    };
+    modal('<h2>' + (titleMap[issueType] || titleMap.BULK_ISSUE) + '</h2>' +
+      '<div class="notice small mb"><strong>' + esc(prod.id) + '</strong> · Job <strong>' + esc(prod.jobCode) + '</strong> · ' + esc(prod.buyer) + ' · Style <strong>' + esc(prod.style) + '</strong></div>' +
+      '<form id="issForm" class="grid">' +
+      '<div class="grid g2">' +
+      '<label class="field"><span>Pilih VPO / Jenis Label</span><select id="issPo" required>' +
+      jobPos.map(function (p) { return '<option value="' + esc(p.poNumber) + '">' + esc(p.poNumber) + ' · ' + esc(p.labelType) + '</option>'; }).join('') +
+      '</select></label>' +
+      '<label class="field"><span>Line Produksi / Meja Finishing</span><input type="text" id="issLine" value="Line 1" placeholder="mis. Line 1, Line 2, Finishing A" required></label></div>' +
+      '<div class="grid g3">' +
+      '<label class="field"><span>Warna &amp; Ukuran (SKU)</span><select id="issSku" required></select></label>' +
+      '<label class="field"><span>Jumlah Label (pcs)</span><input type="number" id="issQty" min="1" value="100" required></label>' +
+      '<label class="field"><span>Penerima di Line (opsional)</span><input type="text" id="issRecv" placeholder="Nama leader line"></label></div>' +
+      '<div id="issScanWrap"></div>' +
+      (issueType !== 'BULK_ISSUE' ? '<label class="field"><span>Alasan ' + (issueType === 'LINE_REPLACEMENT' ? 'Kerusakan/Penggantian' : 'Retur') + ' (Wajib)</span><input type="text" id="issReason" placeholder="mis. Label tersangkut mesin / kelebihan produksi" required></label>' : '<input type="hidden" id="issReason" value="">') +
+      '<div class="row mt"><button class="btn primary" type="submit">✓ Simpan &amp; Catat Transaksi</button><button class="btn" type="button" data-act="closeModal">Batal</button></div></form>', { wide: true });
+
+    var poSel = document.getElementById('issPo');
+    var skuSel = document.getElementById('issSku');
+    var scanWrap = document.getElementById('issScanWrap');
+
+    function populateSkus() {
+      var po = findPo(poSel.value);
+      if (!po) return;
+      skuSel.innerHTML = (po.items || []).map(function (it, idx) {
+        var col = it.color || po.color || '-';
+        return '<option value="' + idx + '">' + esc(col) + ' · ' + esc(it.size) + ' (Order ' + Number(it.qty || 0).toLocaleString('id-ID') + (it.upc ? ' · UPC ' + it.upc : '') + ')</option>';
+      }).join('');
+      updateScanField();
+    }
+    function updateScanField() {
+      var po = findPo(poSel.value);
+      var it = po && po.items && po.items[Number(skuSel.value) || 0];
+      if (!po || !it) { scanWrap.innerHTML = ''; return; }
+      var isBc = R.isBarcodeLabelType(po.labelType, po.hasBarcode, po.buyer) && (it.upc || it.caseUpc);
+      if (isBc) {
+        var target = it.upc || it.caseUpc;
+        scanWrap.innerHTML = '<label class="field"><span>🔫 Wajib Scan / Verifikasi Barcode Roll/Boks (Target: <code>' + esc(target) + '</code>)</span>' +
+          '<input type="text" id="issUpc" placeholder="Tembak scanner ke label ' + esc(target) + ' sebelum diserahkan" required></label>';
+      } else {
+        scanWrap.innerHTML = '<div class="notice small">Label Visual Non-Barcode: pastikan fisik label sesuai Style <strong>' + esc(po.style) + '</strong> · Ukuran <strong>' + esc(it.size) + '</strong>.</div>';
+      }
+    }
+    poSel.addEventListener('change', populateSkus);
+    skuSel.addEventListener('change', updateScanField);
+    populateSkus();
+
+    document.getElementById('issForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var po = findPo(poSel.value);
+      var it = po && po.items && po.items[Number(skuSel.value) || 0];
+      if (!po || !it) return;
+      var upcEl = document.getElementById('issUpc');
+      var scanned = upcEl ? R.normalizeBarcode(upcEl.value) : '';
+      var expected = it.upc || it.caseUpc || '';
+      if (upcEl && expected && scanned !== expected) {
+        beep(false);
+        toast('SALAH LABEL! Barcode terbaca ' + scanned + ', sedangkan target SKU ini adalah ' + expected);
+        return;
+      }
+      beep(true);
+      postAtomicJson('/api/production/issue', {
+        prodId: prod.id,
+        poNumber: po.poNumber,
+        lineName: document.getElementById('issLine').value.trim(),
+        issueType: issueType,
+        color: it.color || po.color || '-',
+        size: it.size || 'ALL',
+        qty: Number(document.getElementById('issQty').value) || 1,
+        scannedUpc: scanned,
+        verifiedOk: true,
+        reason: document.getElementById('issReason').value.trim(),
+        receivedBy: document.getElementById('issRecv').value.trim(),
+        byUser: state.user ? state.user.name : 'Gudang'
+      }, function () {
+        closeModal();
+        render();
+        toast('Transaksi label produksi berhasil dicatat!');
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ UI-11 Monitoring QC Produksi (Multi-User · Scanner &/atau Kamera)
+  var qcCam = { stream: null, timer: null, detector: null, useJsFallback: false, decodeCanvas: null, lastCode: '', lastAt: 0 };
+  function stopQcCamera() {
+    clearInterval(qcCam.timer);
+    if (qcCam.stream) qcCam.stream.getTracks().forEach(function (t) { t.stop(); });
+    qcCam.stream = null;
+    qcCam.lastCode = '';
+    qcCam.lastAt = 0;
+  }
+
+  function startQcCamera() {
+    if (!canAct('qc', 'act')) { toast('Mode Lihat Saja: tidak dapat mengaktifkan kamera QC.'); return; }
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false })
+      .then(function (stream) {
+        qcCam.stream = stream;
+        qcCam.detector = null;
+        qcCam.useJsFallback = false;
+        if (window.BarcodeDecoder) { qcCam.useJsFallback = true; qcCam.decodeCanvas = document.createElement('canvas'); }
+        if ('BarcodeDetector' in window) {
+          try { qcCam.detector = new window.BarcodeDetector({ formats: ['upc_a', 'ean_13', 'upc_e', 'itf', 'code_128'] }); } catch (e) { qcCam.detector = null; }
+        }
+        render();
+      })
+      .catch(function (err) { toast('Kamera QC tidak dapat diakses: ' + err.message); });
+  }
+
+  function attachQcCamera() {
+    var box = document.getElementById('qcCamBox');
+    if (!box || !qcCam.stream) return;
+    var ph = box.querySelector('.placeholder');
+    if (ph) ph.remove();
+    var video = box.querySelector('video');
+    if (!video) {
+      video = document.createElement('video');
+      video.setAttribute('playsinline', '');
+      video.muted = true;
+      box.insertBefore(video, box.firstChild);
+    }
+    if (video.srcObject !== qcCam.stream) { video.srcObject = qcCam.stream; video.play(); }
+    clearInterval(qcCam.timer);
+    qcCam.timer = setInterval(function () {
+      if (!video || video.readyState < 2) return;
+      var onCode = function (code) {
+        if (!code) return;
+        var norm = R.normalizeBarcode(code);
+        if (!norm || (norm === qcCam.lastCode && Date.now() - qcCam.lastAt < 2000)) return;
+        qcCam.lastCode = norm;
+        qcCam.lastAt = Date.now();
+        var photoDataUrl = captureVideoEvidenceDataUrl(video, 1280);
+        processQcBarcode(norm, photoDataUrl);
+      };
+      if (qcCam.detector) {
+        qcCam.detector.detect(video).then(function (hits) {
+          if (hits && hits.length) { onCode(hits[0].rawValue); return; }
+          if (qcCam.useJsFallback && window.BarcodeDecoder) {
+            try {
+              var jf = window.BarcodeDecoder.detectFromVideo(video, qcCam.decodeCanvas);
+              if (jf.length) onCode(jf[0].rawValue);
+            } catch (e) {}
+          }
+        }).catch(function () {});
+      } else if (qcCam.useJsFallback && window.BarcodeDecoder) {
+        try {
+          var found = window.BarcodeDecoder.detectFromVideo(video, qcCam.decodeCanvas);
+          if (found.length) onCode(found[0].rawValue);
+        } catch (e) {}
+      }
+    }, 280);
+  }
+
+  function openQcPhotoModal(opts) {
+    var isNg = opts.result === 'NG';
+    var photoUrl = opts.initialPhoto || '';
+    modal('<h2>' + (isNg ? '⚠ Wajib Foto Bukti Temuan QC (NG / Reject)' : '📸 Wajib Foto Bukti QC (PASS)') + '</h2>' +
+      '<div class="notice ' + (isNg ? 'ng' : 'ok') + ' small mb">' +
+      '<strong>Pos:</strong> ' + esc(opts.stationLabel) + ' · <strong>Line:</strong> ' + esc(opts.lineName) +
+      (opts.scannedCode ? ' · <strong>Kode:</strong> <code>' + esc(opts.scannedCode) + '</code>' : '') +
+      (opts.failReason ? '<br><strong>Temuan:</strong> ' + esc(opts.failReason) : '') + '</div>' +
+      '<form id="qcPhotoForm" class="grid">' +
+      (isNg ? '<label class="field"><span>Detail Alasan NG / Reject</span><input type="text" id="qcNgReason" value="' + esc(opts.failReason || '') + '" placeholder="mis. Salah ukuran hangtag, label miring/terbalik" required></label>' : '') +
+      '<div class="field"><span>📷 Foto Bukti Fisik <strong style="color:var(--ng)">(WAJIB)</strong></span>' +
+      '<input type="file" id="qcEvFile" accept="image/*" capture="environment"' + (photoUrl ? '' : ' required') + '>' +
+      '<div id="qcEvPrev" class="small muted mt" style="margin-top:6px">' + (photoUrl ? '<img src="' + photoUrl + '" style="width:90px;height:90px;object-fit:cover;border-radius:8px">' : 'Ambil foto bukti terlebih dahulu.') + '</div></div>' +
+      '<div class="row mt"><button class="btn ' + (isNg ? 'ng' : 'ok') + '" type="submit">✓ Simpan Hasil QC ' + opts.result + '</button><button class="btn" type="button" data-act="closeModal">Batal</button></div></form>');
+
+    var fi = document.getElementById('qcEvFile');
+    var pv = document.getElementById('qcEvPrev');
+    if (fi) {
+      fi.addEventListener('change', function () {
+        var f = fi.files && fi.files[0];
+        if (!f) return;
+        compressEvidenceImage(f, { maxDim: 1600, quality: 0.84 }).then(function (r) {
+          photoUrl = r.dataUrl || '';
+          if (photoUrl) pv.innerHTML = '<img src="' + photoUrl + '" style="width:90px;height:90px;object-fit:cover;border-radius:8px;border:1px solid var(--border)"> <span class="badge ok">✓ Siap (' + esc(r.sizeNote || f.name) + ')</span>';
+        });
+      });
+    }
+
+    document.getElementById('qcPhotoForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (!photoUrl) { toast('Foto bukti wajib dilampirkan!'); return; }
+      var reasonVal = isNg ? (document.getElementById('qcNgReason').value.trim() || opts.failReason) : '';
+      postAtomicJson('/api/qc/scan', {
+        prodId: opts.prodId,
+        station: opts.station,
+        lineName: opts.lineName,
+        cartonNo: opts.cartonNo,
+        poNumber: opts.poNumber || '',
+        scannedCode: opts.scannedCode || 'VISUAL',
+        matchedColor: opts.matchedColor || opts.expectedColor || '',
+        matchedSize: opts.matchedSize || opts.expectedSize || '',
+        expectedColor: opts.expectedColor || '',
+        expectedSize: opts.expectedSize || '',
+        result: opts.result,
+        failReason: reasonVal,
+        photoDataUrl: photoUrl,
+        operatorName: state.user ? state.user.name : 'Petugas QC'
+      }, function () {
+        state.qcCtx.lastResult = { ok: !isNg, upc: opts.scannedCode || 'VISUAL', msg: isNg ? reasonVal : 'PASS tercatat dengan foto bukti', color: opts.matchedColor || opts.expectedColor, size: opts.matchedSize || opts.expectedSize };
+        closeModal();
+        render();
+        toast('Hasil QC ' + opts.result + ' tersimpan ke server.');
+      });
+    });
+  }
+
+  function processQcBarcode(rawCode, capturedPhoto) {
+    if (!canAct('qc', 'act')) { toast('Mode Lihat Saja pada Monitoring QC.'); return; }
+    var ctx = state.qcCtx || {};
+    var prod = (state.productionOrders || []).filter(function (p) { return p.id === ctx.prodId; })[0];
+    if (!prod) { toast('Pilih Order Produksi terlebih dahulu.'); return; }
+    var jobPos = (state.pos || []).filter(function (p) { return p.jobCode === prod.jobCode; });
+    var res = R.verifyQcScan(rawCode, {
+      jobCode: prod.jobCode,
+      style: prod.style,
+      buyer: prod.buyer,
+      jobPos: jobPos,
+      master: state.master || [],
+      expectedColor: ctx.expectedColor || '',
+      expectedSize: ctx.expectedSize || '',
+      station: ctx.station || 'ENDLINE_FINISHING'
+    });
+    beep(res.ok);
+    var stLabels = { INLINE_SEWING: 'QC Inline Sewing', ENDLINE_FINISHING: 'QC Endline Finishing', PACKING_CARTON: 'QC Packing & Karton' };
+
+    if (!res.ok) {
+      if (capturedPhoto) {
+        postAtomicJson('/api/qc/scan', {
+          prodId: prod.id, station: ctx.station, lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '',
+          poNumber: res.poNumber, scannedCode: res.upc, matchedColor: res.matchedColor, matchedSize: res.matchedSize,
+          expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+          result: 'NG', failReason: res.failReason, photoDataUrl: capturedPhoto,
+          operatorName: state.user ? state.user.name : 'Petugas QC'
+        }, function () {
+          state.qcCtx.lastResult = { ok: false, upc: res.upc, msg: res.failReason, color: res.matchedColor, size: res.matchedSize };
+          render();
+          toast('TEMUAN NG TERCATAT: ' + res.failReason);
+        });
+      } else {
+        openQcPhotoModal({
+          prodId: prod.id, station: ctx.station, stationLabel: stLabels[ctx.station] || ctx.station,
+          lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '', poNumber: res.poNumber,
+          scannedCode: res.upc, matchedColor: res.matchedColor, matchedSize: res.matchedSize,
+          expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+          result: 'NG', failReason: res.failReason
+        });
+      }
+      return;
+    }
+
+    if (state.settings.qcRequirePhotoPass === true && !capturedPhoto) {
+      openQcPhotoModal({
+        prodId: prod.id, station: ctx.station, stationLabel: stLabels[ctx.station] || ctx.station,
+        lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '', poNumber: res.poNumber,
+        scannedCode: res.upc, matchedColor: res.matchedColor, matchedSize: res.matchedSize,
+        expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+        result: 'PASS', failReason: ''
+      });
+      return;
+    }
+
+    postAtomicJson('/api/qc/scan', {
+      prodId: prod.id, station: ctx.station, lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '',
+      poNumber: res.poNumber, scannedCode: res.upc, matchedColor: res.matchedColor, matchedSize: res.matchedSize,
+      expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+      result: 'PASS', failReason: '', photoDataUrl: capturedPhoto || '',
+      operatorName: state.user ? state.user.name : 'Petugas QC'
+    }, function () {
+      state.qcCtx.lastResult = { ok: true, upc: res.upc, msg: 'PASS · ' + (res.matchedColor || '-') + ' · Ukuran ' + (res.matchedSize || '-'), color: res.matchedColor, size: res.matchedSize };
+      render();
+    });
+  }
+
+  function viewQc() {
+    var prods = state.productionOrders || [];
+    if (!prods.length) {
+      return '<div class="card"><h2>🔍 Monitoring QC Produksi</h2><p class="muted">Belum ada Order Produksi Massal yang aktif. Aktifkan terlebih dahulu dari menu <strong>🏭 Produksi &amp; Issuing</strong> setelah Sample Approved (atau Override Marketing/Admin).</p>' +
+        (can('production') ? '<button class="btn primary mt" data-act="go" data-arg="production">Buka Produksi &amp; Issuing →</button>' : '') + '</div>';
+    }
+    var ctx = state.qcCtx || (state.qcCtx = { prodId: '', station: 'ENDLINE_FINISHING', lineName: 'Line 1', cartonNo: '', expectedColor: '', expectedSize: '', inputMode: '', lastResult: null });
+    if (!ctx.prodId || !prods.some(function (p) { return p.id === ctx.prodId; })) ctx.prodId = prods[0].id;
+    var prod = prods.filter(function (p) { return p.id === ctx.prodId; })[0];
+    var jobPos = (state.pos || []).filter(function (p) { return p.jobCode === prod.jobCode; });
+    var canQcAct = canAct('qc', 'act');
+
+    var enScanner = state.settings.qcEnableScanner !== false;
+    var enCamera = state.settings.qcEnableCamera !== false;
+    if (!enScanner && !enCamera) enScanner = true;
+    var mode = ctx.inputMode;
+    if (mode !== 'scanner' && mode !== 'camera') mode = enScanner ? 'scanner' : 'camera';
+    if (mode === 'scanner' && !enScanner) mode = 'camera';
+    if (mode === 'camera' && !enCamera) mode = 'scanner';
+    ctx.inputMode = mode;
+
+    // Kumpulkan warna & ukuran dari VPO job
+    var colors = [];
+    var sizes = [];
+    var skuOrderMap = {};
+    var primaryPo = jobPos.filter(function (p) { return /^1K/i.test(p.vpoNumber || p.poNumber); })[0] || jobPos[0];
+    if (primaryPo) {
+      (primaryPo.items || []).forEach(function (it) {
+        var c = it.color || primaryPo.color || '-';
+        if (colors.indexOf(c) === -1) colors.push(c);
+        if (sizes.indexOf(it.size) === -1) sizes.push(it.size);
+        var k = c + '||' + it.size;
+        skuOrderMap[k] = (skuOrderMap[k] || 0) + (Number(it.qty) || 0);
+      });
+    }
+
+    var prodScans = (state.qcScans || []).filter(function (q) { return q.prodId === prod.id; });
+    var operators = [];
+    prodScans.slice(0, 80).forEach(function (q) { if (q.operatorName && operators.indexOf(q.operatorName) === -1) operators.push(q.operatorName); });
+    var passTotal = prodScans.filter(function (q) { return q.result === 'PASS'; }).length;
+    var ngTotal = prodScans.filter(function (q) { return q.result === 'NG'; }).length;
+    var hasCamera = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+    var modeSwitcher = (enScanner && enCamera) ?
+      '<div class="mode-switcher mb">' +
+      '<button type="button" class="mode-btn' + (mode === 'scanner' ? ' active' : '') + '" data-act="qcMode" data-arg="scanner">🔫 Barcode Scanner (USB / BT)</button>' +
+      '<button type="button" class="mode-btn' + (mode === 'camera' ? ' active' : '') + '" data-act="qcMode" data-arg="camera">📷 Kamera (Live / Foto)</button>' +
+      '</div>' :
+      '<div class="notice small mb">Mode Aktif sesuai Pengaturan Admin: <strong>' + (enScanner ? '🔫 Barcode Scanner (USB / Bluetooth)' : '📷 Kamera (Live / Foto)') + '</strong></div>';
+
+    var inputPanel = mode === 'scanner'
+      ? '<div class="scanner-ready-box mb"><div class="scanner-ico">🔫</div><div><div class="row" style="gap:8px;align-items:center"><strong>Scanner QC Siap Tembak Multi-User</strong><span class="badge ok">⚡ Real-Time</span></div>' +
+        '<div class="small muted">Arahkan scanner USB/Bluetooth ke barcode Hangtag / Care Label / Carton Sticker. Hasil langsung tersinkronisasi dengan petugas QC lain.</div></div></div>' +
+        '<form id="qcScanForm" class="row" style="gap:8px">' +
+        '<input type="text" id="qcScanInput" placeholder="Tembak barcode UPC-A / GTIN-14 di sini..." autocomplete="off" style="flex:1"' + (!canQcAct ? ' disabled' : '') + '>' +
+        '<button class="btn primary" type="submit"' + (!canQcAct ? ' disabled' : '') + '>Cek Barcode</button></form>'
+      : '<div id="qcCamBox" class="camera-box mb">' +
+        '<div class="placeholder"><p><strong>Kamera QC Produksi</strong></p>' +
+        '<div class="row" style="justify-content:center;gap:8px;flex-wrap:wrap">' +
+        (hasCamera ? '<button class="btn primary" type="button" data-act="startQcCam"' + (!canQcAct ? ' disabled' : '') + '>📷 Aktifkan Kamera Live</button>' : '') +
+        '<label class="btn" style="cursor:pointer">📸 Jepret / Scan dari Foto<input type="file" id="qcPhotoScanInp" accept="image/*" capture="environment" style="display:none"' + (!canQcAct ? ' disabled' : '') + '></label>' +
+        '</div></div><div class="cam-frame"></div></div>' +
+        (qcCam.stream ? '<div class="row mb"><button class="btn sm" type="button" data-act="stopQcCam">Matikan Kamera QC</button></div>' : '');
+
+    var lastB = ctx.lastResult;
+    var matrixKeys = Object.keys(skuOrderMap);
+
+    return '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+      '<div><h2 style="margin:0">🔍 Pos Pemeriksaan QC Produksi (Multi-User Real-Time)</h2>' +
+      '<div class="small muted">Setiap tembakan barcode/visual tersimpan atomik di server — banyak petugas QC dapat memindai Style yang sama serentak tanpa tabrakan.</div></div>' +
+      (operators.length ? '<span class="badge info">👥 Operator QC Aktif (' + operators.length + '): ' + esc(operators.join(', ')) + '</span>' : '<span class="badge">Belum ada scan QC</span>') +
+      '</div>' +
+      '<div class="grid g4" style="gap:8px">' +
+      '<label class="field"><span>Order Produksi / Job</span><select id="qcProdSel">' +
+      prods.map(function (p) { return '<option value="' + esc(p.id) + '"' + (p.id === prod.id ? ' selected' : '') + '>' + esc(p.id) + ' · [' + esc(p.jobCode) + '] ' + esc(p.buyer) + ' · ' + esc(p.style) + '</option>'; }).join('') +
+      '</select></label>' +
+      '<label class="field"><span>Pos Pemeriksaan QC</span><select id="qcStationSel">' +
+      '<option value="INLINE_SEWING"' + (ctx.station === 'INLINE_SEWING' ? ' selected' : '') + '>1. QC Inline (Jahit · Main/Care Label)</option>' +
+      '<option value="ENDLINE_FINISHING"' + (ctx.station === 'ENDLINE_FINISHING' ? ' selected' : '') + '>2. QC Endline (Finishing · Hangtag/RFID)</option>' +
+      '<option value="PACKING_CARTON"' + (ctx.station === 'PACKING_CARTON' ? ' selected' : '') + '>3. QC Packing &amp; Karton (GTIN-14)</option>' +
+      '</select></label>' +
+      '<label class="field"><span>Line / Meja QC</span><input type="text" id="qcLineInp" value="' + esc(ctx.lineName || 'Line 1') + '" placeholder="Line 1 / Meja QC A"></label>' +
+      '<label class="field"><span>No. Karton / Bundel (opsional)</span><input type="text" id="qcCartonInp" value="' + esc(ctx.cartonNo || '') + '" placeholder="mis. CTN-01"></label>' +
+      '</div>' +
+      '<div class="grid g2 mt" style="gap:8px">' +
+      '<label class="field"><span>Kunci Target Warna (opsional — kosongkan untuk Auto-Detect)</span><select id="qcColorSel"><option value="">Semua Warna (Auto-Detect dari UPC)</option>' +
+      colors.map(function (c) { return '<option value="' + esc(c) + '"' + (ctx.expectedColor === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') +
+      '</select></label>' +
+      '<label class="field"><span>Kunci Target Ukuran (opsional — kosongkan untuk Auto-Detect)</span><select id="qcSizeSel"><option value="">Semua Ukuran (Auto-Detect dari UPC)</option>' +
+      sizes.map(function (sz) { return '<option value="' + esc(sz) + '"' + (ctx.expectedSize === sz ? ' selected' : '') + '>' + esc(sz) + '</option>'; }).join('') +
+      '</select></label>' +
+      '</div></div>' +
+
+      '<div class="grid g2">' +
+      '<div class="card">' + modeSwitcher + inputPanel +
+      '<div class="mt" style="border-top:1px solid var(--border);padding-top:10px">' +
+      '<div class="small muted mb">Inspeksi Visual Non-Barcode (Main Label / Size Loop / Label tanpa UPC):</div>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+      '<button class="btn ok sm" type="button" data-act="qcManualPass"' + (!canQcAct ? ' disabled' : '') + '>✓ Catat PASS Visual</button>' +
+      '<button class="btn ng sm" type="button" data-act="qcManualNg"' + (!canQcAct ? ' disabled' : '') + '>✖ Catat Temuan NG (Wajib Foto)</button>' +
+      '</div></div></div>' +
+      '<div class="card">' +
+      (lastB ? '<div class="result-banner ' + (lastB.ok ? 'ok' : 'ng') + ' mb">' + (lastB.ok ? '✓ QC PASS' : '✖ QC NG') + '<small>' + esc(lastB.upc) + ' · ' + esc(lastB.msg) + '</small></div>' : '<div class="result-banner idle mb">Siap Memindai QC · ' + esc(prod.style) + '</div>') +
+      '<div class="grid g2" style="gap:10px">' +
+      kpi(passTotal.toLocaleString('id-ID'), 'Total QC PASS') +
+      kpi(ngTotal.toLocaleString('id-ID'), 'Total QC NG / Reject') +
+      '</div>' +
+      '<p class="small muted mt">Kebijakan foto: <strong>Temuan NG selalu wajib foto</strong> · Foto tiap PASS: <strong>' + (state.settings.qcRequirePhotoPass ? 'Wajib' : 'Opsional (Mode Cepat)') + '</strong>.</p>' +
+      '</div></div>' +
+
+      '<div class="card mt"><h3>📊 Matriks Progres Produksi &amp; QC Live per Warna × Ukuran</h3>' +
+      '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Warna · Ukuran</th><th>Target Order</th><th>Inline PASS</th><th>Endline PASS</th><th>Packing PASS</th><th>Total NG</th><th>% Lolos Endline</th></tr></thead><tbody>' +
+      matrixKeys.map(function (k) {
+        var parts = k.split('||');
+        var c = parts[0], sz = parts[1];
+        var tgt = skuOrderMap[k] || 0;
+        var skuQcs = prodScans.filter(function (q) {
+          var qcC = q.matchedColor || q.expectedColor || '';
+          var qcS = q.matchedSize || q.expectedSize || '';
+          return String(qcC).toUpperCase() === String(c).toUpperCase() && R.normalizeSize(qcS) === R.normalizeSize(sz);
+        });
+        var inP = skuQcs.filter(function (q) { return q.station === 'INLINE_SEWING' && q.result === 'PASS'; }).length;
+        var endP = skuQcs.filter(function (q) { return q.station === 'ENDLINE_FINISHING' && q.result === 'PASS'; }).length;
+        var pkP = skuQcs.filter(function (q) { return q.station === 'PACKING_CARTON' && q.result === 'PASS'; }).length;
+        var ngs = skuQcs.filter(function (q) { return q.result === 'NG'; }).length;
+        var pct = tgt ? Math.min(100, (endP / tgt) * 100).toFixed(1) : '0.0';
+        return '<tr><td>' + esc(c) + ' · <strong>' + esc(sz) + '</strong></td><td>' + tgt.toLocaleString('id-ID') + '</td>' +
+          '<td>' + inP + '</td><td><strong>' + endP + '</strong></td><td>' + pkP + '</td>' +
+          '<td>' + (ngs ? '<span class="badge ng">' + ngs + '</span>' : '0') + '</td>' +
+          '<td><span class="badge ' + (Number(pct) >= 100 ? 'ok' : 'info') + '">' + pct + '%</span></td></tr>';
+      }).join('') + '</tbody></table></div></div>' +
+
+      '<div class="card mt"><h3>🕒 Log Scan QC Terbaru (' + prodScans.length + ')</h3>' +
+      (prodScans.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Operator QC</th><th>Pos / Line</th><th>Kode</th><th>Warna · Ukuran</th><th>Hasil</th><th>Keterangan / Foto</th></tr></thead><tbody>' +
+        prodScans.slice(0, 40).map(function (q) {
+          return '<tr><td class="small">' + esc(q.createdAt) + '</td><td><strong>' + esc(q.operatorName) + '</strong></td>' +
+            '<td class="small">' + esc(q.station) + ' · ' + esc(q.lineName) + (q.cartonNo ? ' · ' + esc(q.cartonNo) : '') + '</td>' +
+            '<td><code>' + esc(q.scannedCode || 'VISUAL') + '</code></td>' +
+            '<td class="small">' + esc((q.matchedColor || q.expectedColor || '-') + ' · ' + (q.matchedSize || q.expectedSize || '-')) + '</td>' +
+            '<td><span class="badge ' + (q.result === 'PASS' ? 'ok' : 'ng') + '">' + esc(q.result) + '</span></td>' +
+            '<td class="small">' + esc(q.failReason || '-') + (q.photoPath ? ' · <a href="/' + esc(q.photoPath) + '" target="_blank">📷 Foto</a>' : '') + '</td></tr>';
+        }).join('') + '</tbody></table></div>' : '<p class="small muted">Belum ada data scan QC untuk order produksi ini.</p>') + '</div>';
+  }
+
+  function bindQc() {
+    var ctx = state.qcCtx || {};
+    var ps = document.getElementById('qcProdSel');
+    if (ps) ps.addEventListener('change', function () { ctx.prodId = ps.value; ctx.expectedColor = ''; ctx.expectedSize = ''; ctx.lastResult = null; render(); });
+    var ss = document.getElementById('qcStationSel');
+    if (ss) ss.addEventListener('change', function () { ctx.station = ss.value; render(); });
+    var li = document.getElementById('qcLineInp');
+    if (li) li.addEventListener('change', function () { ctx.lineName = li.value.trim() || 'Line 1'; });
+    var ci = document.getElementById('qcCartonInp');
+    if (ci) ci.addEventListener('change', function () { ctx.cartonNo = ci.value.trim(); });
+    var cs = document.getElementById('qcColorSel');
+    if (cs) cs.addEventListener('change', function () { ctx.expectedColor = cs.value; });
+    var sz = document.getElementById('qcSizeSel');
+    if (sz) sz.addEventListener('change', function () { ctx.expectedSize = sz.value; });
+
+    var sf = document.getElementById('qcScanForm');
+    var si = document.getElementById('qcScanInput');
+    if (sf && si) {
+      var burstTimer = null;
+      si.addEventListener('input', function () {
+        clearTimeout(burstTimer);
+        var v = R.normalizeBarcode(si.value);
+        if (v.length === 12 || v.length === 14) {
+          burstTimer = setTimeout(function () {
+            var cur = R.normalizeBarcode(si.value);
+            if (cur.length === 12 || cur.length === 14) { si.value = ''; processQcBarcode(cur, ''); }
+          }, 180);
+        }
+      });
+      sf.addEventListener('submit', function (e) {
+        e.preventDefault();
+        clearTimeout(burstTimer);
+        var val = si.value.trim();
+        si.value = '';
+        if (val) processQcBarcode(val, '');
+      });
+      si.focus();
+    }
+
+    var pf = document.getElementById('qcPhotoScanInp');
+    if (pf) {
+      pf.addEventListener('change', function () {
+        var f = pf.files && pf.files[0];
+        pf.value = '';
+        if (!f) return;
+        toast('Membaca barcode dari foto QC…');
+        compressEvidenceImage(f, { maxDim: 1600, quality: 0.85 }).then(function (imgRes) {
+          var objUrl = URL.createObjectURL(f);
+          var img = new Image();
+          img.onload = function () {
+            URL.revokeObjectURL(objUrl);
+            decodeBarcodeFromImage(img, function (code) {
+              if (code) processQcBarcode(code, imgRes.dataUrl);
+              else { beep(false); toast('Barcode tidak terbaca pada foto. Dekatkan kamera ke barcode.'); }
+            });
+          };
+          img.src = objUrl;
+        });
+      });
+    }
+    if (qcCam.stream && ctx.inputMode === 'camera') attachQcCamera();
+  }
+
   // ------------------------------------------------------------------ Hub dokumentasi (Memory, Progress, Lab, Blueprint)
   var DOCS = {
     memory: { label: '1. Memory', file: '/docs/1_Memory.md', desc: 'Daftar pekerjaan yang telah dikerjakan' },
@@ -4780,10 +5892,11 @@
   // ------------------------------------------------------------------ registrasi view
   var VIEWS = {
     home: viewHome, scan: viewScan, final: viewFinal, sr: viewSr, po: viewPo,
+    production: viewProduction, qc: viewQc,
     dashboard: viewDashboard, settings: viewSettings, reports: viewReports, docs: viewDocs
   };
   var AFTER = {
-    scan: bindScan, final: bindFinal, sr: bindSr, po: bindPo, settings: bindSettings, reports: bindReports, docs: loadDoc
+    scan: bindScan, final: bindFinal, sr: bindSr, po: bindPo, qc: bindQc, settings: bindSettings, reports: bindReports, docs: loadDoc
   };
 
   // ------------------------------------------------------------------ aksi (event delegation)
@@ -4822,7 +5935,18 @@
       render();
     },
     simScan: function (a) { processScan(a, 'simulasi'); },
-    resetScan: function () { newScanSession(state.scan.poNumber); render(); },
+    resetScan: function () {
+      var poNum = state.scan && state.scan.poNumber;
+      if (state.backendOnline && poNum) {
+        postAtomicJson('/api/warehouse/scan-clear', { poNumber: poNum, byUser: state.user ? state.user.name : 'Gudang' }, function () {
+          newScanSession(poNum);
+          render();
+        });
+        return;
+      }
+      newScanSession(poNum);
+      render();
+    },
     finishReceipt: function () { finishReceipt('TERIMA'); },
     proposeReceipt: function () { finishReceipt('MENUNGGU MARKETING'); },
     newSr: function () { srForm(null); },
@@ -4861,6 +5985,90 @@
     srDelDoc: function (a) { srDeleteDoc(a); },
     srBuyerFeedback: function (a) { srBuyerFeedbackModal(a); },
     srNextRound: function (a) { srCreateNextRound(a); },
+    srReqRpl: function (a) { srRequestReplacementModal(a); },
+    srIssueRpl: function (a) { srIssueReplacementModal(a); },
+    srReceiveRpl: function (a) {
+      postAtomicJson('/api/sr/replacement/receive', { replacementId: a, byUser: state.user ? state.user.name : 'Sample' }, function () {
+        render();
+        toast('Label pengganti ' + a + ' dikonfirmasi telah diterima Bagian Sample.');
+      });
+    },
+    srRejectRpl: function (a) {
+      var reason = prompt('Masukkan alasan penolakan permintaan penggantian ' + a + ':');
+      if (reason === null) return;
+      postAtomicJson('/api/sr/replacement/reject', { replacementId: a, reason: reason || 'Ditolak Gudang', byUser: state.user ? state.user.name : 'Gudang' }, function () {
+        render();
+        toast('Tiket penggantian ' + a + ' ditolak.');
+      });
+    },
+    openProd: function (id) { state.prodSelected = id; go('production'); },
+    startProdFromSr: function (arg) {
+      var parts = String(arg || '').split('|');
+      postAtomicJson('/api/production/start', {
+        jobCode: parts[0], approvedSrId: parts[1] || '', byUser: state.user ? state.user.name : 'Marketing'
+      }, function (res) {
+        state.prodSelected = res.id;
+        go('production');
+        toast('Monitoring Produksi Massal ' + res.id + ' berhasil diaktifkan!');
+      });
+    },
+    openStartProdOverride: function (jc) { openStartProdOverrideModal(jc); },
+    openIssueModal: function (arg) {
+      var parts = String(arg || '').split('|');
+      openIssueLabelModal(parts[0], parts[1] || 'BULK_ISSUE');
+    },
+    setProdStatus: function (arg) {
+      var parts = String(arg || '').split('|');
+      postAtomicJson('/api/production/status', { prodId: parts[0], status: parts[1], byUser: state.user ? state.user.name : 'Admin' }, function () {
+        render();
+        toast('Status order produksi diubah menjadi ' + parts[1]);
+      });
+    },
+    openQcForProd: function (id) { state.qcCtx = state.qcCtx || {}; state.qcCtx.prodId = id; go('qc'); },
+    qcMode: function (m) {
+      state.qcCtx = state.qcCtx || {};
+      state.qcCtx.inputMode = m === 'camera' ? 'camera' : 'scanner';
+      if (state.qcCtx.inputMode === 'scanner') stopQcCamera();
+      render();
+    },
+    startQcCam: startQcCamera,
+    stopQcCam: function () { stopQcCamera(); render(); },
+    qcManualPass: function () {
+      var ctx = state.qcCtx || {};
+      var prod = (state.productionOrders || []).filter(function (p) { return p.id === ctx.prodId; })[0];
+      if (!prod) return;
+      if (state.settings.qcRequirePhotoPass === true) {
+        openQcPhotoModal({
+          prodId: prod.id, station: ctx.station, stationLabel: ctx.station,
+          lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '',
+          scannedCode: 'VISUAL', expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+          result: 'PASS', failReason: ''
+        });
+        return;
+      }
+      beep(true);
+      postAtomicJson('/api/qc/scan', {
+        prodId: prod.id, station: ctx.station, lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '',
+        scannedCode: 'VISUAL', matchedColor: ctx.expectedColor || '', matchedSize: ctx.expectedSize || '',
+        expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+        result: 'PASS', failReason: '', photoDataUrl: '', operatorName: state.user ? state.user.name : 'Petugas QC'
+      }, function () {
+        state.qcCtx.lastResult = { ok: true, upc: 'VISUAL', msg: 'PASS Visual (' + (ctx.expectedColor || 'Semua') + ' · ' + (ctx.expectedSize || 'Semua') + ')' };
+        render();
+      });
+    },
+    qcManualNg: function () {
+      var ctx = state.qcCtx || {};
+      var prod = (state.productionOrders || []).filter(function (p) { return p.id === ctx.prodId; })[0];
+      if (!prod) return;
+      openQcPhotoModal({
+        prodId: prod.id, station: ctx.station, stationLabel: ctx.station,
+        lineName: ctx.lineName || 'Line 1', cartonNo: ctx.cartonNo || '',
+        scannedCode: 'VISUAL', expectedColor: ctx.expectedColor || '', expectedSize: ctx.expectedSize || '',
+        result: 'NG', failReason: ''
+      });
+    },
+    exportProdQcCsv: exportProdQcCsv,
     rcvDecide: function (a) { var p = a.split('|'); receiptDecide(p[0], p[1]); },
     startFinalCam: startFinalCamera,
     stopFinalCam: function () { stopFinalCamera(); render(); },
@@ -4898,6 +6106,16 @@
         return;
       }
       stopFinalCamera();
+      if (state.backendOnline) {
+        postAtomicJson('/api/sr/final-pass', { srId: sr.id, byUser: state.user ? state.user.name : 'Sample' }, function () {
+          state.final = null;
+          render();
+          toast('Semua ' + sum.totalPieces + ' potong LULUS (terverifikasi atomik di server). Diteruskan ke marketing.');
+        }, function (err) {
+          toast(err);
+        });
+        return;
+      }
       sr.status = 'Lulus periksa';
       sr.history.push({ status: sr.status, by: state.user.name, at: now(), note: 'Semua ' + sum.totalPieces + '/' + sum.totalPieces + ' potong lulus pemeriksaan kamera' });
       logAudit('Pemeriksaan akhir LULUS (' + sum.totalPieces + ' potong kamera wajib)', sr.id);
@@ -4909,6 +6127,15 @@
       stopFinalCamera();
       var sr = findSr(state.final.srId);
       var p = state.final.piece || 1;
+      if (state.backendOnline) {
+        postAtomicJson('/api/sr/piece-reset', { srId: sr.id, pieceNo: p, byUser: state.user ? state.user.name : 'Sample' }, function () {
+          if (state.final && state.final.scansByPiece) state.final.scansByPiece[p] = {};
+          if (state.final) { state.final.scans = {}; state.final.activeLabel = ''; }
+          render();
+          toast('GAGAL pada Potong #' + p + ' dicatat. Perbaiki label lalu periksa ulang.');
+        });
+        return;
+      }
       sr.history.push({ status: 'GAGAL periksa akhir', by: state.user.name, at: now(), note: 'Potong #' + p });
       logAudit('Pemeriksaan akhir GAGAL', sr.id);
       if (state.final.scansByPiece) state.final.scansByPiece[p] = {};
@@ -5305,4 +6532,5 @@
   loadState();
   render();
   bootstrapFromBackend();
+  connectLiveEvents();
 })();

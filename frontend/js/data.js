@@ -63,6 +63,27 @@
     ]
   },
   {
+    id: 'production', label: 'Produksi & Issuing', ui: 'UI-10',
+    roles: ['gudang', 'marketing', 'purchasing', 'qc', 'admin'],
+    perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', qc: 'view', admin: 'full' },
+    permOptions: [
+      { value: 'view', label: 'Lihat' },
+      { value: 'issue', label: 'Keluarkan Label' },
+      { value: 'manage', label: 'Kelola & Override' },
+      { value: 'full', label: 'Semua aksi' }
+    ]
+  },
+  {
+    id: 'qc', label: 'Monitoring QC', ui: 'UI-11',
+    roles: ['qc', 'marketing', 'admin'],
+    perms: { qc: 'act', marketing: 'view', admin: 'full' },
+    permOptions: [
+      { value: 'view', label: 'Lihat' },
+      { value: 'act', label: 'Scan & Catat QC' },
+      { value: 'full', label: 'Semua aksi' }
+    ]
+  },
+  {
     id: 'dashboard', label: 'Dashboard', ui: 'UI-07',
     roles: ['marketing', 'qc', 'admin'],
     perms: { marketing: 'decide', qc: 'view', admin: 'view' },
@@ -164,7 +185,11 @@ var SETTINGS = {
   retentionYears: 5,
   escalationDays: 30,
   qtyTolerancePct: 2,
-  sessionMinutes: 30
+  sessionMinutes: 30,
+  qcEnableScanner: true,
+  qcEnableCamera: true,
+  qcRequirePhotoPass: false,
+  qcRequirePhotoNg: true
 };
 
 return {

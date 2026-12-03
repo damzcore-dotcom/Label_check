@@ -320,3 +320,105 @@ test('BUG-01 & BUG-03: verifyPassword menolak salt/hash kosong dan syncFromClien
   const poCheck = afterStaleSync.pos.find((p) => p.poNumber === 'JF-SYNC-01');
   assert.equal(poCheck.revisions.length, 2);
 });
+
+test('Pilar A, B, C: Penggantian Label Sample (wajib foto), Multi-User Sample/Gudang/QC, & Produksi Massal (Override + Toggle Foto QC)', (t) => {
+  const store = makeTempDb(t);
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  // Siapkan Job, VPO, dan SR (2 pcs)
+  store.syncFromClient({
+    jobs: [{ jobCode: '2615-TEST', buyer: 'Joe Fresh', style: 'S7TEST', season: 'Q1 2027', buyerPos: ['PO-999'], bomRequired: [] }],
+    pos: [{
+      poNumber: '1K-TEST-1',
+      vpoNumber: '1K-TEST-1',
+      jobCode: '2615-TEST',
+      buyer: 'Joe Fresh',
+      supplier: 'Nexgen Packaging',
+      style: 'S7TEST',
+      color: 'SLATE BLUE',
+      labelType: 'Price Ticket RFID (JF_PRT)',
+      market: 'CA',
+      activeRevision: 'R1',
+      items: [{ size: 'S', color: 'SLATE BLUE', upc: '888582618659', qty: 1000 }],
+      revisions: [{ rev: 'R1', date: '2026-12-01', status: 'Aktif', by: 'Admin' }]
+    }],
+    srs: [{
+      id: 'SR-MULTI-01',
+      jobCode: '2615-TEST',
+      buyer: 'Joe Fresh',
+      style: 'S7TEST',
+      color: 'SLATE BLUE',
+      size: 'S',
+      qty: 2,
+      requiredLabels: ['Price Ticket RFID (JF_PRT)'],
+      shipDate: '2026-12-10',
+      status: 'Sample selesai',
+      createdBy: 'Tiya',
+      history: [{ status: 'Sample selesai', by: 'Saenudin', at: '2026-12-03 10:00' }]
+    }]
+  });
+
+  // 1. PILAR B: Penggantian Label Sample WAJIB foto bukti cacat
+  const noPhotoRpl = store.createSrReplacement({
+    srId: 'SR-MULTI-01', qtyReplace: 2, labels: ['Price Ticket RFID (JF_PRT)'],
+    reason: 'Salah Jahit', defectPhotoDataUrl: '', byUser: 'Saenudin'
+  });
+  assert.equal(noPhotoRpl.ok, false);
+  assert.match(noPhotoRpl.error, /WAJIB/i);
+
+  const okRpl = store.createSrReplacement({
+    srId: 'SR-MULTI-01', qtyReplace: 2, labels: ['Price Ticket RFID (JF_PRT)'],
+    reason: 'Salah Jahit', notes: '2 baju salah kerah', defectPhotoDataUrl: tinyPng, byUser: 'Saenudin'
+  });
+  assert.equal(okRpl.ok, true);
+  assert.equal(store.issueSrReplacement({ replacementId: okRpl.id, verifiedScans: { 'Price Ticket RFID (JF_PRT)': '888582618659' }, byUser: 'Gudang 1' }).ok, true);
+  const recvRpl = store.receiveSrReplacement({ replacementId: okRpl.id, byUser: 'Saenudin' });
+  assert.equal(recvRpl.ok, true);
+  assert.equal(recvRpl.state.srReplacements.find((r) => r.id === okRpl.id).status, 'Diterima Sample');
+
+  // 2. PILAR A: Multi-User Sample (2 orang memeriksa Potong #1 dan Potong #2 bersamaan)
+  const p1 = store.saveSrPieceCheck({
+    srId: 'SR-MULTI-01', pieceNo: 1, labelName: 'Price Ticket RFID (JF_PRT)',
+    mode: 'BARCODE', upc: '888582618659', photoOk: true, evidenceDataUrl: tinyPng, inspectorName: 'Saenudin'
+  });
+  const p2 = store.saveSrPieceCheck({
+    srId: 'SR-MULTI-01', pieceNo: 2, labelName: 'Price Ticket RFID (JF_PRT)',
+    mode: 'BARCODE', upc: '888582618659', photoOk: true, evidenceDataUrl: tinyPng, inspectorName: 'Sari'
+  });
+  assert.equal(p1.ok, true);
+  assert.equal(p2.ok, true);
+  const passAll = store.completeSrFinalCheck({ srId: 'SR-MULTI-01', byUser: 'Saenudin' });
+  assert.equal(passAll.ok, true);
+  assert.equal(passAll.state.srs.find((s) => s.id === 'SR-MULTI-01').status, 'Lulus periksa');
+
+  // Multi-User Gudang pada PO yang sama
+  store.recordWarehouseScan({ poNumber: '1K-TEST-1', boxNo: 1, upc: '888582618659', ok: true, officerName: 'Gudang A' });
+  const wh2 = store.recordWarehouseScan({ poNumber: '1K-TEST-1', boxNo: 2, upc: '888582618659', ok: true, officerName: 'Gudang B' });
+  assert.equal(wh2.state.warehouseScans.filter((w) => w.poNumber === '1K-TEST-1').length, 2);
+
+  // 3. PILAR C: Produksi Massal (tanpa override ditolak, dengan override Marketing diizinkan)
+  const blockedProd = store.startProductionOrder({ jobCode: '2615-TEST', byUser: 'Tiya', byRole: 'marketing' });
+  assert.equal(blockedProd.ok, false);
+  const ovrProd = store.startProductionOrder({ jobCode: '2615-TEST', overrideNote: 'Urgent shipment disetujui email buyer', byUser: 'Tiya', byRole: 'marketing' });
+  assert.equal(ovrProd.ok, true);
+
+  // Issuing Label ke Line & Penggantian Line
+  const iss1 = store.recordLabelIssuance({ prodId: ovrProd.id, poNumber: '1K-TEST-1', lineName: 'Line 1', issueType: 'BULK_ISSUE', color: 'SLATE BLUE', size: 'S', qty: 500, scannedUpc: '888582618659', byUser: 'Gudang A' });
+  assert.equal(iss1.ok, true);
+
+  // Multi-User QC (2 petugas QC scan bersamaan; NG tanpa foto ditolak; NG dengan foto berhasil)
+  const qcPass1 = store.recordQcScan({ prodId: ovrProd.id, station: 'ENDLINE_FINISHING', lineName: 'Line 1', scannedCode: '888582618659', matchedColor: 'SLATE BLUE', matchedSize: 'S', result: 'PASS', operatorName: 'QC Budi' });
+  const qcNgNoPhoto = store.recordQcScan({ prodId: ovrProd.id, station: 'ENDLINE_FINISHING', lineName: 'Line 1', scannedCode: '888582618659', result: 'NG', failReason: 'Salah size', operatorName: 'QC Ani' });
+  const qcNgWithPhoto = store.recordQcScan({ prodId: ovrProd.id, station: 'ENDLINE_FINISHING', lineName: 'Line 1', scannedCode: '888582618659', matchedColor: 'SLATE BLUE', matchedSize: 'S', result: 'NG', failReason: 'Salah size', photoDataUrl: tinyPng, operatorName: 'QC Ani' });
+  assert.equal(qcPass1.ok, true);
+  assert.equal(qcNgNoPhoto.ok, false);
+  assert.equal(qcNgWithPhoto.ok, true);
+  assert.equal(qcNgWithPhoto.state.qcScans.filter((q) => q.prodId === ovrProd.id).length, 2);
+
+  // Bersihkan folder bukti test
+  t.after(() => {
+    ['SR-MULTI-01', 'replacements_SR-MULTI-01', 'qc_2615-TEST'].forEach((dir) => {
+      try { fs.rmSync(path.join(__dirname, '..', 'storage', 'evidence', dir), { recursive: true, force: true }); } catch (e) {}
+    });
+  });
+});

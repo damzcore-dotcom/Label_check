@@ -7,7 +7,15 @@
 const { createDbInstance } = require('./db.js');
 
 function createApiHandler(customDbPath) {
-  const store = createDbInstance(customDbPath);
+  const sseClients = new Set();
+  function broadcastChange(ev) {
+    if (!sseClients.size) return;
+    const msg = 'event: update\ndata: ' + JSON.stringify(ev || { scope: 'all', at: Date.now() }) + '\n\n';
+    for (const res of sseClients) {
+      try { res.write(msg); } catch (e) { sseClients.delete(res); }
+    }
+  }
+  const store = createDbInstance(customDbPath, { onChange: broadcastChange });
 
   function sendJson(res, status, obj) {
     const body = JSON.stringify(obj);
@@ -48,6 +56,25 @@ function createApiHandler(customDbPath) {
     const deviceToken = req.headers['x-device-token'] || '';
 
     try {
+      if (req.method === 'GET' && urlPath === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'Connection': 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        });
+        res.write('event: connected\ndata: ' + JSON.stringify({ ok: true, clients: sseClients.size + 1, at: Date.now() }) + '\n\n');
+        sseClients.add(res);
+        const hb = setInterval(() => {
+          try { res.write(': ping\n\n'); } catch (e) { clearInterval(hb); sseClients.delete(res); }
+        }, 25000);
+        req.on('close', () => {
+          clearInterval(hb);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
       if (req.method === 'GET' && urlPath === '/api/bootstrap') {
         const snap = store.getStateSnapshot(sessionToken, deviceToken);
         return sendJson(res, 200, Object.assign({ ok: true, backendOnline: true, engine: 'SQLite WAL (storage/labelcheck.db)' }, snap));
@@ -122,6 +149,88 @@ function createApiHandler(customDbPath) {
       if (req.method === 'POST' && urlPath === '/api/sr/doc-delete') {
         const body = await readJsonBody(req);
         const result = store.deleteSrDoc(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/piece-check') {
+        const body = await readJsonBody(req);
+        const result = store.saveSrPieceCheck(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/piece-reset') {
+        const body = await readJsonBody(req);
+        const result = store.clearSrPieceChecks(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/final-pass') {
+        const body = await readJsonBody(req);
+        const result = store.completeSrFinalCheck(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/replacement/create') {
+        const body = await readJsonBody(req);
+        const result = store.createSrReplacement(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/replacement/issue') {
+        const body = await readJsonBody(req);
+        const result = store.issueSrReplacement(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/replacement/receive') {
+        const body = await readJsonBody(req);
+        const result = store.receiveSrReplacement(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/sr/replacement/reject') {
+        const body = await readJsonBody(req);
+        const result = store.rejectSrReplacement(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/warehouse/scan') {
+        const body = await readJsonBody(req);
+        const result = store.recordWarehouseScan(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/warehouse/scan-clear') {
+        const body = await readJsonBody(req);
+        const result = store.clearWarehouseScans(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/start') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        const result = store.startProductionOrder(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Marketing',
+          byRole: (caller && caller.role) || body.byRole || ''
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/status') {
+        const body = await readJsonBody(req);
+        const result = store.updateProductionStatus(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/issue') {
+        const body = await readJsonBody(req);
+        const result = store.recordLabelIssuance(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/qc/scan') {
+        const body = await readJsonBody(req);
+        const result = store.recordQcScan(body);
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 

@@ -48,13 +48,20 @@ function todayStr() {
   return nowStr().slice(0, 10);
 }
 
-function createDbInstance(customDbPath) {
+function createDbInstance(customDbPath, opts) {
   ensureDirs();
   const dbPath = customDbPath || path.join(STORAGE_DIR, 'labelcheck.db');
   const db = new DatabaseSync(dbPath);
+  const onChange = (opts && typeof opts.onChange === 'function') ? opts.onChange : null;
+  function notifyChange(scope, detail) {
+    if (onChange) {
+      try { onChange({ scope: scope || 'all', detail: detail || null, at: Date.now() }); } catch (e) {}
+    }
+  }
 
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS users (
@@ -229,6 +236,112 @@ function createDbInstance(customDbPath) {
       action TEXT NOT NULL,
       object TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS sr_piece_checks (
+      sr_id TEXT NOT NULL,
+      piece_no INTEGER NOT NULL,
+      label_name TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'BARCODE',
+      upc TEXT,
+      manual INTEGER NOT NULL DEFAULT 0,
+      visual_ok INTEGER NOT NULL DEFAULT 0,
+      photo_ok INTEGER NOT NULL DEFAULT 0,
+      photo_path TEXT,
+      thumb_url TEXT,
+      size_note TEXT,
+      source TEXT,
+      inspector_name TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (sr_id, piece_no, label_name)
+    );
+
+    CREATE TABLE IF NOT EXISTS sr_replacements (
+      id TEXT PRIMARY KEY,
+      sr_id TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      qty_replace INTEGER NOT NULL,
+      labels_json TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      notes TEXT,
+      defect_photo_path TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Diminta',
+      issued_by TEXT,
+      issued_at TEXT,
+      verified_scans_json TEXT,
+      received_by TEXT,
+      received_at TEXT,
+      rejected_reason TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS warehouse_scan_events (
+      id TEXT PRIMARY KEY,
+      po_number TEXT NOT NULL,
+      box_no INTEGER NOT NULL DEFAULT 1,
+      target_color TEXT,
+      pl_id TEXT,
+      upc TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'BARCODE',
+      ok INTEGER NOT NULL DEFAULT 1,
+      checks_json TEXT NOT NULL DEFAULT '[]',
+      item_json TEXT,
+      officer_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS production_orders (
+      id TEXT PRIMARY KEY,
+      job_code TEXT NOT NULL,
+      buyer TEXT NOT NULL,
+      style TEXT NOT NULL,
+      approved_sr_id TEXT,
+      override_note TEXT,
+      status TEXT NOT NULL DEFAULT 'Berjalan',
+      target_qty INTEGER NOT NULL DEFAULT 0,
+      started_by TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS label_issuances (
+      id TEXT PRIMARY KEY,
+      prod_id TEXT NOT NULL,
+      job_code TEXT NOT NULL,
+      po_number TEXT NOT NULL,
+      line_name TEXT NOT NULL,
+      issue_type TEXT NOT NULL DEFAULT 'BULK_ISSUE',
+      color TEXT NOT NULL,
+      size TEXT NOT NULL,
+      qty INTEGER NOT NULL,
+      scanned_upc TEXT,
+      verified_ok INTEGER NOT NULL DEFAULT 1,
+      reason TEXT,
+      issued_by TEXT NOT NULL,
+      received_by TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS qc_scan_events (
+      id TEXT PRIMARY KEY,
+      prod_id TEXT NOT NULL,
+      job_code TEXT NOT NULL,
+      buyer TEXT NOT NULL,
+      style TEXT NOT NULL,
+      station TEXT NOT NULL,
+      line_name TEXT NOT NULL,
+      carton_no TEXT,
+      po_number TEXT,
+      scanned_code TEXT,
+      matched_color TEXT,
+      matched_size TEXT,
+      expected_color TEXT,
+      expected_size TEXT,
+      result TEXT NOT NULL,
+      fail_reason TEXT,
+      photo_path TEXT,
+      operator_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   function ensureColumn(table, col, colDef) {
@@ -252,6 +365,7 @@ function createDbInstance(customDbPath) {
   ensureColumn('po_items', 'carton_no', 'TEXT');
   ensureColumn('sample_requests', 'shipment_json', 'TEXT');
   ensureColumn('sample_requests', 'meta_json', 'TEXT');
+  ensureColumn('sample_requests', 'version', 'INTEGER NOT NULL DEFAULT 1');
 
   function defaultClaimDays(supplier) {
     const s = String(supplier || '').toLowerCase();
@@ -301,6 +415,27 @@ function createDbInstance(customDbPath) {
       ).run('damzaja', 'Damzaja (Administrator)', 'admin', pw.hash, pw.salt, nowStr());
     }
     cleanupDummyDataKeepUsers();
+    ensureDefaultMenuEntries();
+  }
+
+  function ensureDefaultMenuEntries() {
+    const existingIds = new Set(db.prepare('SELECT menu_id FROM access_matrix').all().map((r) => r.menu_id));
+    const insMat = db.prepare(
+      'INSERT OR IGNORE INTO access_matrix (sort_order, menu_id, label, ui, roles_json, perms_json, perm_options_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    D.MENU.forEach((m, idx) => {
+      if (!existingIds.has(m.id)) {
+        insMat.run(
+          idx,
+          m.id,
+          m.label,
+          m.ui,
+          JSON.stringify(m.roles || []),
+          JSON.stringify(m.perms || {}),
+          JSON.stringify(m.permOptions || [])
+        );
+      }
+    });
   }
 
   function seedDatabase() {
@@ -314,6 +449,12 @@ function createDbInstance(customDbPath) {
       DELETE FROM po_items;
       DELETE FROM po_revisions;
       DELETE FROM sample_requests;
+      DELETE FROM sr_piece_checks;
+      DELETE FROM sr_replacements;
+      DELETE FROM warehouse_scan_events;
+      DELETE FROM production_orders;
+      DELETE FROM label_issuances;
+      DELETE FROM qc_scan_events;
       DELETE FROM receipts;
       DELETE FROM audit_logs;
     `);
@@ -416,7 +557,7 @@ function createDbInstance(customDbPath) {
       }));
 
     const setRow = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('main');
-    const settings = setRow ? JSON.parse(setRow.value_json) : D.SETTINGS;
+    const settings = Object.assign({}, D.SETTINGS, setRow ? JSON.parse(setRow.value_json) : {});
 
     const jobRows = db.prepare('SELECT * FROM jobs ORDER BY rowid ASC').all();
     const jobs = jobRows.map((j) => ({
@@ -510,6 +651,7 @@ function createDbInstance(customDbPath) {
           decision: s.decision,
           decisionNote: s.decision_note,
           heldSince: s.held_since,
+          version: Number(s.version) || 1,
           sampleType: meta.sampleType || 'Pre-Production (PP Sample)',
           submissionRound: Number(meta.submissionRound) || 1,
           destination: meta.destination || '',
@@ -523,6 +665,129 @@ function createDbInstance(customDbPath) {
           history: JSON.parse(s.history_json || '[]')
         };
       });
+
+    const srPieceChecks = db
+      .prepare('SELECT * FROM sr_piece_checks ORDER BY sr_id ASC, piece_no ASC')
+      .all()
+      .map((r) => ({
+        srId: r.sr_id,
+        pieceNo: r.piece_no,
+        labelName: r.label_name,
+        mode: r.mode,
+        upc: r.upc || '',
+        manual: !!r.manual,
+        visualOk: !!r.visual_ok,
+        photoOk: !!r.photo_ok,
+        photoPath: r.photo_path || '',
+        thumbUrl: r.thumb_url || '',
+        sizeNote: r.size_note || '',
+        source: r.source || 'kamera',
+        inspectorName: r.inspector_name,
+        updatedAt: r.updated_at
+      }));
+
+    const srReplacements = db
+      .prepare('SELECT * FROM sr_replacements ORDER BY rowid DESC')
+      .all()
+      .map((r) => ({
+        id: r.id,
+        srId: r.sr_id,
+        requestedBy: r.requested_by,
+        requestedAt: r.requested_at,
+        qtyReplace: r.qty_replace,
+        labels: JSON.parse(r.labels_json || '[]'),
+        reason: r.reason,
+        notes: r.notes || '',
+        defectPhotoPath: r.defect_photo_path || '',
+        status: r.status,
+        issuedBy: r.issued_by || '',
+        issuedAt: r.issued_at || '',
+        verifiedScans: r.verified_scans_json ? JSON.parse(r.verified_scans_json) : {},
+        receivedBy: r.received_by || '',
+        receivedAt: r.received_at || '',
+        rejectedReason: r.rejected_reason || ''
+      }));
+
+    const warehouseScans = db
+      .prepare('SELECT * FROM warehouse_scan_events ORDER BY rowid DESC LIMIT 500')
+      .all()
+      .map((w) => ({
+        id: w.id,
+        poNumber: w.po_number,
+        box: w.box_no,
+        targetColor: w.target_color || '',
+        plId: w.pl_id || '',
+        upc: w.upc,
+        mode: w.mode,
+        ok: !!w.ok,
+        checks: JSON.parse(w.checks_json || '[]'),
+        item: w.item_json ? JSON.parse(w.item_json) : null,
+        officer: w.officer_name,
+        at: w.created_at
+      }));
+
+    const productionOrders = db
+      .prepare('SELECT * FROM production_orders ORDER BY rowid DESC')
+      .all()
+      .map((po) => ({
+        id: po.id,
+        jobCode: po.job_code,
+        buyer: po.buyer,
+        style: po.style,
+        approvedSrId: po.approved_sr_id || '',
+        overrideNote: po.override_note || '',
+        status: po.status,
+        targetQty: po.target_qty || 0,
+        startedBy: po.started_by,
+        startedAt: po.started_at,
+        version: Number(po.version) || 1
+      }));
+
+    const labelIssuances = db
+      .prepare('SELECT * FROM label_issuances ORDER BY rowid DESC LIMIT 500')
+      .all()
+      .map((li) => ({
+        id: li.id,
+        prodId: li.prod_id,
+        jobCode: li.job_code,
+        poNumber: li.po_number,
+        lineName: li.line_name,
+        issueType: li.issue_type,
+        color: li.color,
+        size: li.size,
+        qty: li.qty,
+        scannedUpc: li.scanned_upc || '',
+        verifiedOk: !!li.verified_ok,
+        reason: li.reason || '',
+        issuedBy: li.issued_by,
+        receivedBy: li.received_by || '',
+        createdAt: li.created_at
+      }));
+
+    const qcScans = db
+      .prepare('SELECT * FROM qc_scan_events ORDER BY rowid DESC LIMIT 1000')
+      .all()
+      .map((q) => ({
+        id: q.id,
+        prodId: q.prod_id,
+        jobCode: q.job_code,
+        buyer: q.buyer,
+        style: q.style,
+        station: q.station,
+        lineName: q.line_name,
+        cartonNo: q.carton_no || '',
+        poNumber: q.po_number || '',
+        scannedCode: q.scanned_code || '',
+        matchedColor: q.matched_color || '',
+        matchedSize: q.matched_size || '',
+        expectedColor: q.expected_color || '',
+        expectedSize: q.expected_size || '',
+        result: q.result,
+        failReason: q.fail_reason || '',
+        photoPath: q.photo_path || '',
+        operatorName: q.operator_name,
+        createdAt: q.created_at
+      }));
 
     const receipts = db
       .prepare('SELECT * FROM receipts ORDER BY sort_order ASC, rowid DESC')
@@ -578,6 +843,12 @@ function createDbInstance(customDbPath) {
       packingLists: packingLists,
       master: buildMasterList(pos),
       srs: srs,
+      srPieceChecks: srPieceChecks,
+      srReplacements: srReplacements,
+      warehouseScans: warehouseScans,
+      productionOrders: productionOrders,
+      labelIssuances: labelIssuances,
+      qcScans: qcScans,
       receipts: receipts,
       audit: audit
     };
@@ -822,35 +1093,45 @@ function createDbInstance(customDbPath) {
       }
 
       if (Array.isArray(payload.srs) && payload.srs.length) {
-        const existingShip = {};
-        const existingMeta = {};
-        db.prepare('SELECT id, shipment_json, meta_json FROM sample_requests').all().forEach((row) => {
-          existingShip[row.id] = row.shipment_json || null;
-          existingMeta[row.id] = row.meta_json ? JSON.parse(row.meta_json) : {};
+        const existingRows = {};
+        db.prepare('SELECT * FROM sample_requests').all().forEach((row) => {
+          existingRows[row.id] = row;
         });
         const insSr = db.prepare(
           `INSERT OR REPLACE INTO sample_requests
-           (id, sort_order, buyer, style, color, size, qty, required_labels_json, ship_date, status, source, created_by, bag_code, decision, decision_note, held_since, history_json, shipment_json, meta_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, sort_order, buyer, style, color, size, qty, required_labels_json, ship_date, status, source, created_by, bag_code, decision, decision_note, held_since, history_json, shipment_json, meta_json, version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         payload.srs.forEach((s, idx) => {
           if (!s || !s.id) return;
-          const shipJson = s.shipment !== undefined
-            ? (s.shipment ? JSON.stringify(s.shipment) : null)
-            : (existingShip[s.id] || null);
-          const prevM = existingMeta[s.id] || {};
+          const prevRow = existingRows[s.id] || null;
+          const prevHist = prevRow ? JSON.parse(prevRow.history_json || '[]') : [];
+          const prevVer = prevRow ? (Number(prevRow.version) || 1) : 0;
+          const clientHist = Array.isArray(s.history) ? s.history : [];
+          const clientVer = Number(s.version) || 1;
+          const isStaleStatus = !!prevRow && (prevHist.length > clientHist.length || prevVer > clientVer);
+
+          const shipJson = isStaleStatus
+            ? (prevRow.shipment_json || (s.shipment ? JSON.stringify(s.shipment) : null))
+            : (s.shipment !== undefined ? (s.shipment ? JSON.stringify(s.shipment) : null) : (prevRow ? prevRow.shipment_json : null));
+          const prevM = (prevRow && prevRow.meta_json) ? JSON.parse(prevRow.meta_json) : {};
           const metaObj = {
-            jobCode: s.jobCode !== undefined ? s.jobCode : (prevM.jobCode || ''),
-            sampleType: s.sampleType !== undefined ? s.sampleType : (prevM.sampleType || 'Pre-Production (PP Sample)'),
-            submissionRound: s.submissionRound !== undefined ? (Number(s.submissionRound) || 1) : (prevM.submissionRound || 1),
-            destination: s.destination !== undefined ? s.destination : (prevM.destination || ''),
-            packMethod: s.packMethod !== undefined ? s.packMethod : (prevM.packMethod || ''),
-            season: s.season !== undefined ? s.season : (prevM.season || ''),
-            attnBuyer: s.attnBuyer !== undefined ? s.attnBuyer : (prevM.attnBuyer || ''),
-            notes: s.notes !== undefined ? s.notes : (prevM.notes || ''),
-            refDocs: Array.isArray(s.refDocs) ? s.refDocs : (Array.isArray(prevM.refDocs) ? prevM.refDocs : []),
-            buyerFeedback: s.buyerFeedback !== undefined ? s.buyerFeedback : (prevM.buyerFeedback || null)
+            jobCode: s.jobCode || prevM.jobCode || '',
+            sampleType: s.sampleType || prevM.sampleType || 'Pre-Production (PP Sample)',
+            submissionRound: Math.max(Number(s.submissionRound) || 1, Number(prevM.submissionRound) || 1),
+            destination: s.destination || prevM.destination || '',
+            packMethod: s.packMethod || prevM.packMethod || '',
+            season: s.season || prevM.season || '',
+            attnBuyer: s.attnBuyer || prevM.attnBuyer || '',
+            notes: s.notes || prevM.notes || '',
+            refDocs: (Array.isArray(prevM.refDocs) && prevM.refDocs.length > (Array.isArray(s.refDocs) ? s.refDocs.length : 0))
+              ? prevM.refDocs
+              : (Array.isArray(s.refDocs) ? s.refDocs : (Array.isArray(prevM.refDocs) ? prevM.refDocs : [])),
+            buyerFeedback: (isStaleStatus && prevM.buyerFeedback) ? prevM.buyerFeedback : (s.buyerFeedback !== undefined ? s.buyerFeedback : (prevM.buyerFeedback || null))
           };
+          const nextVer = isStaleStatus
+            ? prevVer
+            : (Math.max(prevVer, clientVer) + (clientHist.length > prevHist.length ? 1 : 0));
           insSr.run(
             s.id,
             idx,
@@ -861,16 +1142,17 @@ function createDbInstance(customDbPath) {
             s.qty,
             JSON.stringify(s.requiredLabels || []),
             s.shipDate,
-            s.status,
-            s.source || 'Form aplikasi',
-            s.createdBy || 'Marketing',
-            s.bagCode || null,
-            s.decision || null,
-            s.decisionNote || null,
-            s.heldSince || null,
-            JSON.stringify(s.history || []),
+            isStaleStatus ? prevRow.status : s.status,
+            s.source || (prevRow && prevRow.source) || 'Form aplikasi',
+            s.createdBy || (prevRow && prevRow.created_by) || 'Marketing',
+            isStaleStatus ? (prevRow.bag_code || s.bagCode || null) : (s.bagCode || null),
+            isStaleStatus ? (prevRow.decision || s.decision || null) : (s.decision || null),
+            isStaleStatus ? (prevRow.decision_note || s.decisionNote || null) : (s.decisionNote || null),
+            isStaleStatus ? (prevRow.held_since || s.heldSince || null) : (s.heldSince || null),
+            JSON.stringify(isStaleStatus ? prevHist : clientHist),
             shipJson,
-            JSON.stringify(metaObj)
+            JSON.stringify(metaObj),
+            nextVer || 1
           );
         });
       }
@@ -903,15 +1185,26 @@ function createDbInstance(customDbPath) {
       }
 
       if (Array.isArray(payload.audit) && payload.audit.length) {
-        db.exec('DELETE FROM audit_logs');
+        // Audit log bersifat APPEND-ONLY agar aksi multi-user tidak pernah saling menghapus riwayat
+        const existingKeys = new Set(
+          db.prepare('SELECT at, user_name, action, object FROM audit_logs ORDER BY id DESC LIMIT 300')
+            .all()
+            .map((r) => [r.at, r.user_name, r.action, r.object].join('|'))
+        );
         const insA = db.prepare('INSERT INTO audit_logs (at, user_name, action, object) VALUES (?, ?, ?, ?)');
-        payload.audit.slice(0, 100).reverse().forEach((a) => {
-          insA.run(a.at, a.user, a.action, a.object);
+        payload.audit.slice(0, 50).reverse().forEach((a) => {
+          if (!a || !a.action) return;
+          const k = [a.at, a.user, a.action, a.object].join('|');
+          if (!existingKeys.has(k)) {
+            insA.run(a.at || nowStr(), a.user || 'Sistem', a.action, a.object || '-');
+            existingKeys.add(k);
+          }
         });
       }
 
       db.exec('COMMIT');
       cleanupDummyDataKeepUsers();
+      notifyChange('sync');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
@@ -1514,7 +1807,438 @@ function createDbInstance(customDbPath) {
     } catch (e) {}
 
     logAudit(byUser || 'Marketing', 'Menghapus lampiran ' + removedName, cleanId);
+    notifyChange('sr', { srId: cleanId });
     return { ok: true, state: getStateSnapshot() };
+  }
+
+  // ---- HELPER SIMPAN FOTO BUKTI KE STORAGE ----
+  function saveBase64PhotoFile(folderName, prefix, dataUrl, fallbackName) {
+    if (!dataUrl || typeof dataUrl !== 'string') return '';
+    const m = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+    const ext = m ? (m[1].includes('png') ? '.png' : m[1].includes('webp') ? '.webp' : '.jpg') : (path.extname(fallbackName || '.jpg') || '.jpg');
+    const rawB64 = m ? m[2] : dataUrl;
+    const buf = Buffer.from(rawB64, 'base64');
+    if (!buf.length) return '';
+    const dir = path.join(EVIDENCE_DIR, folderName.replace(/[^a-zA-Z0-9._-]/g, '_'));
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const fname = prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6) + ext;
+    fs.writeFileSync(path.join(dir, fname), buf);
+    return 'storage/evidence/' + folderName.replace(/[^a-zA-Z0-9._-]/g, '_') + '/' + fname;
+  }
+
+  // ---- ATOMIC MULTI-USER: PEMERIKSAAN AKHIR SAMPLE PER POTONG (TITIK 4) ----
+  function saveSrPieceCheck({ srId, pieceNo, labelName, mode, upc, manual, visualOk, photoOk, evidenceDataUrl, thumbUrl, sizeNote, source, inspectorName }) {
+    const cleanId = String(srId || '').trim();
+    const pNo = Math.max(1, Number(pieceNo) || 1);
+    const lbl = String(labelName || '').trim();
+    if (!cleanId || !lbl) return { ok: false, error: 'SR dan nama label wajib diisi.' };
+    const srRow = db.prepare('SELECT id FROM sample_requests WHERE id = ?').get(cleanId);
+    if (!srRow) return { ok: false, error: 'Sample Request tidak ditemukan.' };
+
+    const prev = db.prepare('SELECT * FROM sr_piece_checks WHERE sr_id = ? AND piece_no = ? AND label_name = ?').get(cleanId, pNo, lbl);
+    let photoPath = (prev && prev.photo_path) || '';
+    if (evidenceDataUrl) {
+      const saved = saveBase64PhotoFile(cleanId, 'P' + pNo + '_' + lbl.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12), evidenceDataUrl);
+      if (saved) photoPath = saved;
+    }
+
+    const nextMode = mode || (prev && prev.mode) || 'BARCODE';
+    const nextUpc = upc !== undefined ? String(upc || '') : ((prev && prev.upc) || '');
+    const nextManual = manual !== undefined ? (manual ? 1 : 0) : ((prev && prev.manual) || 0);
+    const nextVisual = visualOk !== undefined ? (visualOk ? 1 : 0) : ((prev && prev.visual_ok) || 0);
+    const nextPhotoOk = (photoOk || !!photoPath || (prev && prev.photo_ok)) ? 1 : 0;
+    const nextThumb = thumbUrl || (prev && prev.thumb_url) || (photoPath ? ('/' + photoPath) : '');
+    const nextSizeNote = sizeNote !== undefined ? String(sizeNote || '') : ((prev && prev.size_note) || '');
+    const nextSource = source || (prev && prev.source) || 'kamera';
+    const who = String(inspectorName || 'Petugas Sample').trim();
+
+    db.prepare(`
+      INSERT OR REPLACE INTO sr_piece_checks
+      (sr_id, piece_no, label_name, mode, upc, manual, visual_ok, photo_ok, photo_path, thumb_url, size_note, source, inspector_name, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(cleanId, pNo, lbl, nextMode, nextUpc, nextManual, nextVisual, nextPhotoOk, photoPath, nextThumb, nextSizeNote, nextSource, who, nowStr());
+
+    notifyChange('sr_piece', { srId: cleanId, pieceNo: pNo });
+    return { ok: true, photoPath: photoPath, state: getStateSnapshot() };
+  }
+
+  function clearSrPieceChecks({ srId, pieceNo, byUser }) {
+    const cleanId = String(srId || '').trim();
+    const pNo = Math.max(1, Number(pieceNo) || 1);
+    const row = db.prepare('SELECT * FROM sample_requests WHERE id = ?').get(cleanId);
+    if (!row) return { ok: false, error: 'Sample Request tidak ditemukan.' };
+    db.prepare('DELETE FROM sr_piece_checks WHERE sr_id = ? AND piece_no = ?').run(cleanId, pNo);
+    const hist = JSON.parse(row.history_json || '[]');
+    hist.push({ status: 'GAGAL periksa akhir', by: byUser || 'Sample', at: nowStr(), note: 'Potong #' + pNo + ' ditolak & direset' });
+    db.prepare('UPDATE sample_requests SET history_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(hist), cleanId);
+    logAudit(byUser || 'Sample', 'Pemeriksaan akhir GAGAL (Potong #' + pNo + ')', cleanId);
+    notifyChange('sr', { srId: cleanId });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function completeSrFinalCheck({ srId, byUser }) {
+    const cleanId = String(srId || '').trim();
+    const row = db.prepare('SELECT * FROM sample_requests WHERE id = ?').get(cleanId);
+    if (!row) return { ok: false, error: 'Sample Request tidak ditemukan.' };
+    const totalPieces = Math.max(1, Number(row.qty) || 1);
+    const reqLabels = JSON.parse(row.required_labels_json || '[]');
+    const checks = db.prepare('SELECT * FROM sr_piece_checks WHERE sr_id = ?').all(cleanId);
+
+    const snap = getStateSnapshot();
+    const upcMap = {};
+    (snap.pos || []).forEach((p) => {
+      if (String(p.style || '').toUpperCase() !== String(row.style || '').toUpperCase()) return;
+      (p.items || []).forEach((i) => {
+        if (!i.upc) return;
+        const cMatch = !row.color || !i.color || String(i.color).toUpperCase() === String(row.color).toUpperCase();
+        if (cMatch && !upcMap[i.size]) upcMap[i.size] = i.upc;
+      });
+    });
+
+    for (let p = 1; p <= totalPieces; p++) {
+      const scanObj = {};
+      checks.filter((c) => c.piece_no === p).forEach((c) => {
+        scanObj[c.label_name] = {
+          mode: c.mode,
+          upc: c.upc || '',
+          manual: !!c.manual,
+          visualOk: !!c.visual_ok,
+          photoOk: !!c.photo_ok
+        };
+      });
+      const res = R.finalCheck({
+        buyer: row.buyer, style: row.style, color: row.color, size: row.size,
+        requiredLabels: reqLabels, upcBySize: upcMap, requireCameraPhoto: true
+      }, scanObj);
+      if (!res.pass) {
+        return { ok: false, error: 'Potong #' + p + ' belum lengkap terverifikasi kamera di server.', firstUnchecked: p };
+      }
+    }
+
+    const hist = JSON.parse(row.history_json || '[]');
+    const inspectors = Array.from(new Set(checks.map((c) => c.inspector_name).filter(Boolean)));
+    hist.push({
+      status: 'Lulus periksa',
+      by: byUser || 'Sample',
+      at: nowStr(),
+      note: 'Semua ' + totalPieces + '/' + totalPieces + ' potong lulus pemeriksaan kamera' + (inspectors.length > 1 ? ' (Tim: ' + inspectors.join(', ') + ')' : '')
+    });
+    db.prepare('UPDATE sample_requests SET status = ?, history_json = ?, version = version + 1 WHERE id = ?')
+      .run('Lulus periksa', JSON.stringify(hist), cleanId);
+    logAudit(byUser || 'Sample', 'Pemeriksaan akhir LULUS (' + totalPieces + ' potong kamera wajib)', cleanId);
+    notifyChange('sr', { srId: cleanId });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  // ---- PILAR B: PENGGANTIAN / RE-ISSUE LABEL SAMPLE (WAJIB FOTO BUKTI CACAT) ----
+  function createSrReplacement({ srId, qtyReplace, labels, reason, notes, defectPhotoDataUrl, defectPhotoName, byUser }) {
+    const cleanId = String(srId || '').trim();
+    const qty = Math.max(1, Number(qtyReplace) || 0);
+    const lbls = Array.isArray(labels) ? labels.filter(Boolean) : [];
+    const rsn = String(reason || '').trim();
+    if (!cleanId) return { ok: false, error: 'Sample Request wajib dipilih.' };
+    if (!lbls.length) return { ok: false, error: 'Pilih minimal 1 jenis label/hangtag pengganti.' };
+    if (!rsn) return { ok: false, error: 'Alasan cacat/reject wajib diisi.' };
+    if (!defectPhotoDataUrl) {
+      return { ok: false, error: 'Foto bukti baju/label yang rusak WAJIB dilampirkan sebelum meminta penggantian ke Gudang.' };
+    }
+    const srRow = db.prepare('SELECT * FROM sample_requests WHERE id = ?').get(cleanId);
+    if (!srRow) return { ok: false, error: 'Sample Request tidak ditemukan.' };
+
+    const photoPath = saveBase64PhotoFile('replacements_' + cleanId, 'DEFECT', defectPhotoDataUrl, defectPhotoName);
+    if (!photoPath) return { ok: false, error: 'Gagal menyimpan file foto bukti cacat.' };
+
+    const existing = db.prepare('SELECT id FROM sr_replacements').all();
+    let maxN = 0;
+    existing.forEach((r) => {
+      const m = String(r.id || '').match(/(\d+)$/);
+      if (m) maxN = Math.max(maxN, Number(m[1]));
+    });
+    const rplId = 'RPL-' + String(new Date().getFullYear()) + '-' + String(maxN + 1).padStart(4, '0');
+
+    db.prepare(`
+      INSERT INTO sr_replacements
+      (id, sr_id, requested_by, requested_at, qty_replace, labels_json, reason, notes, defect_photo_path, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Diminta')
+    `).run(rplId, cleanId, byUser || 'Sample', nowStr(), qty, JSON.stringify(lbls), rsn, String(notes || '').trim(), photoPath);
+
+    const hist = JSON.parse(srRow.history_json || '[]');
+    hist.push({ status: 'Minta Penggantian Label (' + rplId + ')', by: byUser || 'Sample', at: nowStr(), note: qty + ' pcs · ' + rsn + ' · ' + lbls.join(', ') });
+    db.prepare('UPDATE sample_requests SET history_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(hist), cleanId);
+
+    logAudit(byUser || 'Sample', 'Mengajukan penggantian label ' + qty + ' pcs (' + rsn + ')', rplId + ' / ' + cleanId);
+    notifyChange('sr_replacement', { srId: cleanId, rplId: rplId });
+    return { ok: true, id: rplId, photoPath: photoPath, state: getStateSnapshot() };
+  }
+
+  function issueSrReplacement({ replacementId, verifiedScans, byUser }) {
+    const id = String(replacementId || '').trim();
+    const row = db.prepare('SELECT * FROM sr_replacements WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Tiket penggantian tidak ditemukan.' };
+    if (row.status !== 'Diminta') return { ok: false, error: 'Tiket penggantian sudah diproses (' + row.status + ').' };
+
+    db.prepare(`
+      UPDATE sr_replacements
+      SET status = 'Dikeluarkan Gudang', issued_by = ?, issued_at = ?, verified_scans_json = ?
+      WHERE id = ?
+    `).run(byUser || 'Gudang', nowStr(), JSON.stringify(verifiedScans || {}), id);
+
+    const srRow = db.prepare('SELECT * FROM sample_requests WHERE id = ?').get(row.sr_id);
+    if (srRow) {
+      const hist = JSON.parse(srRow.history_json || '[]');
+      hist.push({ status: 'Penggantian Dikeluarkan Gudang (' + id + ')', by: byUser || 'Gudang', at: nowStr(), note: row.qty_replace + ' pcs terverifikasi' });
+      db.prepare('UPDATE sample_requests SET history_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(hist), row.sr_id);
+    }
+    logAudit(byUser || 'Gudang', 'Mengeluarkan ' + row.qty_replace + ' pcs label pengganti terverifikasi', id + ' / ' + row.sr_id);
+    notifyChange('sr_replacement', { srId: row.sr_id, rplId: id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function receiveSrReplacement({ replacementId, byUser }) {
+    const id = String(replacementId || '').trim();
+    const row = db.prepare('SELECT * FROM sr_replacements WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Tiket penggantian tidak ditemukan.' };
+    if (row.status !== 'Dikeluarkan Gudang') return { ok: false, error: 'Tiket belum dikeluarkan Gudang (' + row.status + ').' };
+
+    db.prepare(`
+      UPDATE sr_replacements
+      SET status = 'Diterima Sample', received_by = ?, received_at = ?
+      WHERE id = ?
+    `).run(byUser || 'Sample', nowStr(), id);
+
+    const srRow = db.prepare('SELECT * FROM sample_requests WHERE id = ?').get(row.sr_id);
+    if (srRow) {
+      const hist = JSON.parse(srRow.history_json || '[]');
+      hist.push({ status: 'Penggantian Diterima Sample (' + id + ')', by: byUser || 'Sample', at: nowStr(), note: row.qty_replace + ' pcs diterima lengkap' });
+      db.prepare('UPDATE sample_requests SET history_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(hist), row.sr_id);
+    }
+    logAudit(byUser || 'Sample', 'Menerima ' + row.qty_replace + ' pcs label pengganti', id + ' / ' + row.sr_id);
+    notifyChange('sr_replacement', { srId: row.sr_id, rplId: id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function rejectSrReplacement({ replacementId, reason, byUser }) {
+    const id = String(replacementId || '').trim();
+    const row = db.prepare('SELECT * FROM sr_replacements WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Tiket penggantian tidak ditemukan.' };
+    db.prepare("UPDATE sr_replacements SET status = 'Ditolak', rejected_reason = ?, issued_by = ?, issued_at = ? WHERE id = ?")
+      .run(String(reason || 'Ditolak').trim(), byUser || 'Gudang', nowStr(), id);
+    logAudit(byUser || 'Gudang', 'Menolak penggantian label: ' + (reason || '-'), id + ' / ' + row.sr_id);
+    notifyChange('sr_replacement', { srId: row.sr_id, rplId: id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  // ---- ATOMIC MULTI-USER: SCAN PENERIMAAN GUDANG (TITIK 1) ----
+  function recordWarehouseScan({ poNumber, boxNo, targetColor, plId, upc, mode, ok, checks, item, officerName }) {
+    const cleanPo = String(poNumber || '').trim();
+    if (!cleanPo || !upc) return { ok: false, error: 'PO dan kode scan wajib diisi.' };
+    const id = 'WSC-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    db.prepare(`
+      INSERT INTO warehouse_scan_events
+      (id, po_number, box_no, target_color, pl_id, upc, mode, ok, checks_json, item_json, officer_name, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      cleanPo,
+      Math.max(1, Number(boxNo) || 1),
+      String(targetColor || ''),
+      String(plId || ''),
+      String(upc),
+      String(mode || 'BARCODE'),
+      ok ? 1 : 0,
+      JSON.stringify(checks || []),
+      item ? JSON.stringify(item) : null,
+      String(officerName || 'Petugas Gudang'),
+      nowStr()
+    );
+    notifyChange('warehouse_scan', { poNumber: cleanPo });
+    return { ok: true, id: id, state: getStateSnapshot() };
+  }
+
+  function clearWarehouseScans({ poNumber, byUser }) {
+    const cleanPo = String(poNumber || '').trim();
+    if (!cleanPo) return { ok: false, error: 'Nomor PO wajib diisi.' };
+    db.prepare('DELETE FROM warehouse_scan_events WHERE po_number = ?').run(cleanPo);
+    logAudit(byUser || 'Gudang', 'Mereset sesi scan penerimaan', 'PO ' + cleanPo);
+    notifyChange('warehouse_scan', { poNumber: cleanPo });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  // ---- PILAR C: MONITORING PRODUKSI MASSAL (UI-10) & QC MULTI-USER (UI-11) ----
+  function startProductionOrder({ jobCode, approvedSrId, overrideNote, byUser, byRole }) {
+    const cleanJob = String(jobCode || '').trim();
+    if (!cleanJob) return { ok: false, error: 'Job Code wajib dipilih.' };
+
+    const existing = db.prepare('SELECT * FROM production_orders WHERE job_code = ?').get(cleanJob);
+    if (existing) {
+      return { ok: false, error: 'Monitoring produksi untuk Job ' + cleanJob + ' sudah aktif (' + existing.id + ').' };
+    }
+
+    const snap = getStateSnapshot();
+    const jobPos = (snap.pos || []).filter((p) => p.jobCode === cleanJob);
+    if (!jobPos.length) return { ok: false, error: 'Job ' + cleanJob + ' tidak memiliki VPO aktif.' };
+
+    const approvedSrs = (snap.srs || []).filter((s) =>
+      (s.jobCode === cleanJob || s.style === jobPos[0].style) &&
+      s.buyerFeedback && s.buyerFeedback.status === 'Approved'
+    );
+    const chosenSr = approvedSrId
+      ? approvedSrs.find((s) => s.id === approvedSrId)
+      : (approvedSrs[0] || null);
+
+    const note = String(overrideNote || '').trim();
+    if (!chosenSr) {
+      if (!note) {
+        return { ok: false, error: 'Belum ada Sample Request Approved by Buyer. Isi Catatan Alasan Override (khusus Marketing/Admin) jika ingin tetap memulai produksi.' };
+      }
+      if (byRole && !['admin', 'marketing'].includes(byRole)) {
+        return { ok: false, error: 'Hanya Marketing atau Admin yang berwenang melakukan Override sebelum Sample Approved.' };
+      }
+    }
+
+    let targetQty = 0;
+    const primaryVpo = jobPos.find((p) => /^1K/i.test(p.vpoNumber || p.poNumber)) || jobPos[0];
+    if (primaryVpo && Array.isArray(primaryVpo.items)) {
+      targetQty = primaryVpo.items.reduce((a, i) => a + (Number(i.qty) || 0), 0);
+    }
+
+    const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM production_orders').get();
+    const prodId = 'PRD-' + new Date().getFullYear() + '-' + String((countRow ? countRow.cnt : 0) + 1).padStart(4, '0');
+
+    db.prepare(`
+      INSERT INTO production_orders
+      (id, job_code, buyer, style, approved_sr_id, override_note, status, target_qty, started_by, started_at, version)
+      VALUES (?, ?, ?, ?, ?, ?, 'Berjalan', ?, ?, ?, 1)
+    `).run(
+      prodId,
+      cleanJob,
+      jobPos[0].buyer,
+      jobPos[0].style,
+      chosenSr ? chosenSr.id : '',
+      chosenSr ? '' : note,
+      targetQty,
+      byUser || 'Marketing',
+      nowStr()
+    );
+
+    logAudit(
+      byUser || 'Marketing',
+      chosenSr
+        ? ('Mengaktifkan Monitoring Produksi Massal (ref. ' + chosenSr.id + ' Approved)')
+        : ('Mengaktifkan Monitoring Produksi Massal [OVERRIDE]: ' + note),
+      prodId + ' / Job ' + cleanJob
+    );
+    notifyChange('production', { prodId: prodId, jobCode: cleanJob });
+    return { ok: true, id: prodId, state: getStateSnapshot() };
+  }
+
+  function updateProductionStatus({ prodId, status, byUser }) {
+    const id = String(prodId || '').trim();
+    const st = String(status || '').trim();
+    const allowed = ['Berjalan', 'QC Selesai', 'Tutup / Ekspor'];
+    if (!allowed.includes(st)) return { ok: false, error: 'Status produksi tidak valid.' };
+    const row = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    db.prepare('UPDATE production_orders SET status = ?, version = version + 1 WHERE id = ?').run(st, id);
+    logAudit(byUser || 'Admin', 'Mengubah status produksi menjadi ' + st, id + ' / Job ' + row.job_code);
+    notifyChange('production', { prodId: id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function recordLabelIssuance({ prodId, poNumber, lineName, issueType, color, size, qty, scannedUpc, verifiedOk, reason, receivedBy, byUser }) {
+    const cleanProd = String(prodId || '').trim();
+    const cleanPo = String(poNumber || '').trim();
+    const cleanLine = String(lineName || '').trim();
+    const cleanType = ['BULK_ISSUE', 'LINE_REPLACEMENT', 'RETURN_LEFTOVER'].includes(issueType) ? issueType : 'BULK_ISSUE';
+    const numQty = Math.max(1, Number(qty) || 0);
+    if (!cleanProd || !cleanPo || !cleanLine) {
+      return { ok: false, error: 'Order Produksi, VPO, dan Nama Line wajib diisi.' };
+    }
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+
+    const id = 'ISS-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+    db.prepare(`
+      INSERT INTO label_issuances
+      (id, prod_id, job_code, po_number, line_name, issue_type, color, size, qty, scanned_upc, verified_ok, reason, issued_by, received_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      cleanProd,
+      prod.job_code,
+      cleanPo,
+      cleanLine,
+      cleanType,
+      String(color || '-'),
+      String(size || 'ALL'),
+      numQty,
+      String(scannedUpc || ''),
+      verifiedOk === false ? 0 : 1,
+      String(reason || '').trim(),
+      byUser || 'Gudang',
+      String(receivedBy || '').trim(),
+      nowStr()
+    );
+
+    const typeLabel = cleanType === 'LINE_REPLACEMENT' ? 'Penggantian Line' : (cleanType === 'RETURN_LEFTOVER' ? 'Retur Sisa Label' : 'Issuing Label ke Line');
+    logAudit(byUser || 'Gudang', typeLabel + ' ' + numQty + ' pcs (' + color + ' · ' + size + ') → ' + cleanLine, cleanPo);
+    notifyChange('production', { prodId: cleanProd });
+    return { ok: true, id: id, state: getStateSnapshot() };
+  }
+
+  function recordQcScan({ prodId, station, lineName, cartonNo, poNumber, scannedCode, matchedColor, matchedSize, expectedColor, expectedSize, result, failReason, photoDataUrl, operatorName }) {
+    const cleanProd = String(prodId || '').trim();
+    const st = ['INLINE_SEWING', 'ENDLINE_FINISHING', 'PACKING_CARTON'].includes(station) ? station : 'ENDLINE_FINISHING';
+    const resVal = String(result || 'PASS').toUpperCase() === 'NG' ? 'NG' : 'PASS';
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+
+    const setRow = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('main');
+    const settings = Object.assign({}, D.SETTINGS, setRow ? JSON.parse(setRow.value_json) : {});
+    if (resVal === 'NG' && settings.qcRequirePhotoNg !== false && !photoDataUrl) {
+      return { ok: false, error: 'Foto bukti temuan NG / Reject WAJIB dilampirkan.' };
+    }
+    if (resVal === 'PASS' && settings.qcRequirePhotoPass === true && !photoDataUrl) {
+      return { ok: false, error: 'Pengaturan pabrik mewajibkan foto kamera pada setiap potongan PASS di QC.' };
+    }
+
+    let photoPath = '';
+    if (photoDataUrl) {
+      photoPath = saveBase64PhotoFile('qc_' + prod.job_code, st + '_' + resVal, photoDataUrl);
+    }
+
+    const id = 'QCS-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    db.prepare(`
+      INSERT INTO qc_scan_events
+      (id, prod_id, job_code, buyer, style, station, line_name, carton_no, po_number, scanned_code, matched_color, matched_size, expected_color, expected_size, result, fail_reason, photo_path, operator_name, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      cleanProd,
+      prod.job_code,
+      prod.buyer,
+      prod.style,
+      st,
+      String(lineName || 'Line 1'),
+      String(cartonNo || ''),
+      String(poNumber || ''),
+      String(scannedCode || ''),
+      String(matchedColor || expectedColor || ''),
+      String(matchedSize || expectedSize || ''),
+      String(expectedColor || ''),
+      String(expectedSize || ''),
+      resVal,
+      String(failReason || ''),
+      photoPath,
+      String(operatorName || 'Petugas QC'),
+      nowStr()
+    );
+
+    if (resVal === 'NG') {
+      logAudit(operatorName || 'Petugas QC', 'Temuan QC NG (' + st + ' · ' + (lineName || '-') + '): ' + (failReason || 'Tidak sesuai'), prod.job_code + ' / ' + (scannedCode || 'Visual'));
+    }
+    notifyChange('qc_scan', { prodId: cleanProd, jobCode: prod.job_code });
+    return { ok: true, id: id, photoPath: photoPath, state: getStateSnapshot() };
   }
 
   seedIfEmpty();
@@ -1533,6 +2257,19 @@ function createDbInstance(customDbPath) {
     saveSrRefDoc: saveSrRefDoc,
     saveSrBuyerFeedback: saveSrBuyerFeedback,
     deleteSrDoc: deleteSrDoc,
+    saveSrPieceCheck: saveSrPieceCheck,
+    clearSrPieceChecks: clearSrPieceChecks,
+    completeSrFinalCheck: completeSrFinalCheck,
+    createSrReplacement: createSrReplacement,
+    issueSrReplacement: issueSrReplacement,
+    receiveSrReplacement: receiveSrReplacement,
+    rejectSrReplacement: rejectSrReplacement,
+    recordWarehouseScan: recordWarehouseScan,
+    clearWarehouseScans: clearWarehouseScans,
+    startProductionOrder: startProductionOrder,
+    updateProductionStatus: updateProductionStatus,
+    recordLabelIssuance: recordLabelIssuance,
+    recordQcScan: recordQcScan,
     resetToDemo: seedDatabase,
     logAudit: logAudit
   };
