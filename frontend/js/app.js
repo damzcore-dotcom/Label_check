@@ -717,10 +717,19 @@
       '<div class="row" style="gap:6px">' + outboxBadge + (state.backendOnline ? '<span class="badge ok">' + (state.liveConnected ? '⚡ Live Multi-User · ' : 'Backend Aktif · ') + esc(state.backendEngine) + '</span>' : '<span class="badge info">Mode Browser Lokal</span>') + '</div></div>' +
       content +
       '</main></div>' +
-      '<nav class="bottom-nav">' + menu.map(function (m) {
-        var cnt = navTaskCount(m.id);
-        return '<button class="' + (m.id === state.view ? 'active' : '') + '" data-act="go" data-arg="' + m.id + '"><span class="ico">' + ICONS[m.id] + (cnt > 0 ? '<i class="nav-dot">' + cnt + '</i>' : '') + '</span>' + esc(m.label.split(' ')[0]) + '</button>';
-      }).join('') + '</nav>';
+      '<nav class="bottom-nav">' + (function () {
+        var shortLbl = {
+          home: 'Beranda', scan: 'Scan', final: 'Periksa', sr: 'Sample', po: 'PO',
+          production: 'Produksi', qc: 'QC', settings: 'Setelan', reports: 'Laporan'
+        };
+        return menu.map(function (m) {
+          var cnt = navTaskCount(m.id);
+          var lbl = shortLbl[m.id] || m.label.split(' ')[0];
+          return '<button class="' + (m.id === state.view ? 'active' : '') + '" data-act="go" data-arg="' + m.id + '">' +
+            '<span class="ico">' + ICONS[m.id] + (cnt > 0 ? '<i class="nav-dot">' + cnt + '</i>' : '') + '</span>' +
+            '<span class="nav-lbl">' + esc(lbl) + '</span></button>';
+        }).join('');
+      })() + '</nav>';
 
     if (AFTER[state.view]) AFTER[state.view]();
   }
