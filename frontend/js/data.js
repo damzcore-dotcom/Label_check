@@ -64,14 +64,14 @@
     ]
   },
   {
-    id: 'production', label: 'Produksi & Issuing', ui: 'UI-10',
+    id: 'production', label: 'Produksi & Packing', ui: 'UI-10',
     roles: ['gudang', 'marketing', 'purchasing', 'produksi', 'qc', 'admin'],
     perms: { gudang: 'issue', marketing: 'manage', purchasing: 'view', produksi: 'line', qc: 'view', admin: 'full' },
     permOptions: [
       { value: 'view', label: 'Lihat' },
-      { value: 'line', label: 'Produksi (Ganti/Retur)' },
-      { value: 'issue', label: 'Gudang (Keluarkan)' },
-      { value: 'manage', label: 'Kelola & Override' },
+      { value: 'line', label: 'Produksi (Jahit, Packing, Ganti/Retur)' },
+      { value: 'issue', label: 'Gudang (Keluarkan Label)' },
+      { value: 'manage', label: 'Marketing (Target Ekspor & Override)' },
       { value: 'full', label: 'Semua aksi' }
     ]
   },

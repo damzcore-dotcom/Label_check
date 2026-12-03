@@ -219,7 +219,120 @@ function createApiHandler(customDbPath) {
 
       if (req.method === 'POST' && urlPath === '/api/production/status') {
         const body = await readJsonBody(req);
+        if (sessionToken) {
+          const caller = store.getSessionUser(sessionToken);
+          const snap = store.getStateSnapshot();
+          if (caller && !R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
+            return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengubah status order produksi.' });
+          }
+        }
         const result = store.updateProductionStatus(body);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/targets') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          if (!R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
+            return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengatur Target Baju & Rencana Packing Ekspor.' });
+          }
+        }
+        const result = store.saveProductionTargets(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Marketing'
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/output') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+            || caller.role === 'admin';
+          if (!okRole) {
+            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Produksi, Marketing, atau Admin yang dapat mencatat output jahit/cutting.' });
+          }
+        }
+        const result = store.recordProductionOutput(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/output/delete') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+            || caller.role === 'admin';
+          if (!okRole) {
+            return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus catatan output produksi.' });
+          }
+        }
+        const result = store.deleteProductionOutput(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/carton') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+            || R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
+            || caller.role === 'admin';
+          if (!okRole) {
+            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Produksi, QC, Marketing, atau Admin yang dapat mencatat karton packing ekspor.' });
+          }
+        }
+        const result = store.recordExportCarton(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/carton/status') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+            || caller.role === 'admin';
+          if (!okRole) {
+            return sendJson(res, 403, { ok: false, error: 'Hanya Petugas QC, Marketing, atau Admin yang dapat memverifikasi status karton ekspor.' });
+          }
+        }
+        const result = store.updateExportCartonStatus(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'QC'
+        }));
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/production/carton/delete') {
+        const body = await readJsonBody(req);
+        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
+        if (caller) {
+          const snap = store.getStateSnapshot();
+          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+            || caller.role === 'admin';
+          if (!okRole) {
+            return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus data karton ekspor.' });
+          }
+        }
+        const result = store.deleteExportCarton(Object.assign({}, body, {
+          byUser: body.byUser || (caller && caller.name) || 'Produksi'
+        }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 

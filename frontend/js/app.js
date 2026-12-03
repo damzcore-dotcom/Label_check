@@ -44,10 +44,14 @@
     srReplacements: [],
     warehouseScans: [],
     productionOrders: [],
+    productionTargets: [],
+    productionOutputs: [],
+    exportCartons: [],
     labelIssuances: [],
     qcScans: [],
     liveConnected: false,
     prodSelected: null,
+    prodDetailTab: 'plan',
     qcCtx: { prodId: '', station: 'ENDLINE_FINISHING', lineName: 'Line 1', cartonNo: '', expectedColor: '', expectedSize: '', inputMode: '', lastResult: null },
     master: clone(D.MASTER),
     devices: clone(D.DEVICES),
@@ -286,6 +290,9 @@
       if (Array.isArray(snap.srReplacements)) state.srReplacements = snap.srReplacements;
       if (Array.isArray(snap.warehouseScans)) state.warehouseScans = snap.warehouseScans;
       if (Array.isArray(snap.productionOrders)) state.productionOrders = snap.productionOrders;
+      if (Array.isArray(snap.productionTargets)) state.productionTargets = snap.productionTargets;
+      if (Array.isArray(snap.productionOutputs)) state.productionOutputs = snap.productionOutputs;
+      if (Array.isArray(snap.exportCartons)) state.exportCartons = snap.exportCartons;
       if (Array.isArray(snap.labelIssuances)) state.labelIssuances = snap.labelIssuances;
       if (Array.isArray(snap.qcScans)) state.qcScans = snap.qcScans;
       if (Array.isArray(snap.master)) state.master = stripDummyFromList(snap.master, 'poNumber', DUMMY_POS);
@@ -5111,7 +5118,7 @@
   function issueTypeBadge(t) {
     if (t === 'BULK_ISSUE') return '<span class="badge ok">Issuing Awal</span>';
     if (t === 'LINE_REPLACEMENT') return '<span class="badge warn">Penggantian / Scrap</span>';
-    if (t === 'LINE_RETURN') return '<span class="badge info">Retur Gudang</span>';
+    if (t === 'RETURN_LEFTOVER' || t === 'LINE_RETURN') return '<span class="badge info">Retur Gudang</span>';
     return '<span class="badge">' + esc(t) + '</span>';
   }
 
@@ -5157,13 +5164,33 @@
       var prodRows = filteredProdOrdersReport();
       var issRows = filteredIssuancesReport();
       var qcRows = filteredQcScansReport();
+      var prodIdsMap = {};
+      prodRows.forEach(function (p) { prodIdsMap[p.id] = true; });
+      var ctnRows = (state.exportCartons || []).filter(function (c) {
+        if (!f.prodQ) return true;
+        if (prodIdsMap[c.prodId]) return true;
+        var hay = (c.id + ' ' + c.prodId + ' ' + c.jobCode + ' ' + c.cartonNo + ' ' + c.status + ' ' + c.packedBy + ' ' + (c.verifiedBy || '')).toLowerCase();
+        return hay.indexOf(f.prodQ.toLowerCase()) !== -1;
+      });
       var runningCount = prodRows.filter(function (p) { return p.status === 'Berjalan'; }).length;
       var closedCount = prodRows.filter(function (p) { return p.status === 'QC Selesai' || p.status === 'Tutup / Ekspor'; }).length;
-      var totalTarget = prodRows.reduce(function (a, p) { return a + (Number(p.targetQty) || 0); }, 0);
+      var sumBuyerExport = 0;
+      var sumSewTarget = 0;
+      var sumSewDone = 0;
+      var sumPackDone = 0;
+      prodRows.forEach(function (pr) {
+        var mx = computeProdMatrix(pr);
+        sumBuyerExport += mx.totals.buyerPoQty;
+        sumSewTarget += mx.totals.sewingTargetQty;
+        sumSewDone += mx.totals.sewGood;
+        sumPackDone += mx.totals.packedPcs;
+      });
+      var sumSewRem = Math.max(0, sumSewTarget - sumSewDone);
+      var sumPackRem = Math.max(0, sumBuyerExport - sumPackDone);
+      var totalCartonsCount = ctnRows.reduce(function (a, c) { return a + (Number(c.cartonCount) || 1); }, 0);
       var totalBulk = issRows.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
       var totalScrap = issRows.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-      var totalRetur = issRows.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-      var scrapRatio = totalBulk > 0 ? ((totalScrap / totalBulk) * 100).toFixed(1) : '0.0';
+      var totalRetur = issRows.filter(function (i) { return i.issueType === 'RETURN_LEFTOVER' || i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
       var totalPass = qcRows.filter(function (q) { return q.result === 'PASS'; }).length;
       var totalNg = qcRows.filter(function (q) { return q.result === 'NG'; }).length;
       var qcPassRate = qcRows.length ? ((totalPass / qcRows.length) * 100).toFixed(1) : '0.0';
@@ -5171,26 +5198,27 @@
         f.prodQ ? ('Cari: "' + f.prodQ + '"') : '',
         f.qcStation ? ('Pos: ' + qcStationLabel(f.qcStation)) : '',
         f.qcResult ? ('Hasil QC: ' + f.qcResult) : ''
-      ].filter(Boolean).join(' · ') || 'Semua Produksi & QC';
+      ].filter(Boolean).join(' · ') || 'Semua Produksi, Jahit, Packing & QC';
 
       return tabsHtml +
-        reportPrintHeader('Laporan Rekonsiliasi Produksi Massal, Issuing Label & QC', prodFilterSummary) +
+        reportPrintHeader('Laporan Rekonsiliasi Produksi Massal, Jahit, Packing Ekspor & QC', prodFilterSummary) +
         '<div class="grid g4 mb report-kpi-grid">' +
-          reportKpiCard(prodRows.length, 'Order Produksi Massal', 'Berjalan: ' + runningCount + ' · Selesai/Ekspor: ' + closedCount, 'info') +
-          reportKpiCard(totalBulk.toLocaleString('id-ID') + ' pcs', 'Issuing Label ke Line', 'Target produksi: ' + totalTarget.toLocaleString('id-ID') + ' pcs', 'accent') +
-          reportKpiCard(totalScrap.toLocaleString('id-ID') + ' pcs', 'Penggantian / Scrap Line', 'Rasio scrap: ' + scrapRatio + '% · Retur: ' + totalRetur.toLocaleString('id-ID') + ' pcs', totalScrap > 0 ? 'warn' : 'ok') +
-          reportKpiCard(qcRows.length ? (qcPassRate + '%') : '-', 'QC Pass Rate (' + qcRows.length + ' scan)', 'PASS: ' + totalPass.toLocaleString('id-ID') + ' · NG: ' + totalNg.toLocaleString('id-ID'), totalNg > 0 ? 'ng' : 'ok') +
+          reportKpiCard(prodRows.length + ' Order', 'Target Ekspor: ' + sumBuyerExport.toLocaleString('id-ID') + ' pcs', 'Berjalan: ' + runningCount + ' · Selesai/Ekspor: ' + closedCount, 'info') +
+          reportKpiCard(sumSewDone.toLocaleString('id-ID') + ' / ' + sumSewTarget.toLocaleString('id-ID'), 'Progres Jahit (Sewing)', 'Sisa harus dijahit: ' + sumSewRem.toLocaleString('id-ID') + ' pcs', sumSewRem > 0 ? 'warn' : 'ok') +
+          reportKpiCard(sumPackDone.toLocaleString('id-ID') + ' / ' + sumBuyerExport.toLocaleString('id-ID'), 'Progres Packing Ekspor', 'Sisa packing: ' + sumPackRem.toLocaleString('id-ID') + ' pcs · ' + totalCartonsCount + ' karton', sumPackRem > 0 ? 'accent' : 'ok') +
+          reportKpiCard(qcRows.length ? (qcPassRate + '%') : '-', 'QC Pass Rate & Label', 'PASS: ' + totalPass + ' · NG: ' + totalNg + ' · Label: ' + totalBulk.toLocaleString('id-ID') + ' (Scrap ' + totalScrap + ', Retur ' + totalRetur + ')', totalNg > 0 ? 'ng' : 'ok') +
         '</div>' +
         '<div class="card mb">' +
-          '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Rekap Order Produksi &amp; Rekonsiliasi Label</h2>' +
+          '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Rekap Order Produksi, Jahit &amp; Packing Ekspor</h2>' +
           '<div class="row no-print" style="gap:6px;flex-wrap:wrap">' +
             '<button class="btn primary sm" type="button" data-act="exportProdSummaryCsv">Ekspor Rekap Produksi (CSV)</button>' +
+            '<button class="btn sm" type="button" data-act="exportCartonsCsv">Ekspor Packing List (CSV)</button>' +
             '<button class="btn sm" type="button" data-act="exportIssuanceCsv">Ekspor Issuing (CSV)</button>' +
             '<button class="btn sm" type="button" data-act="exportProdQcCsv">Ekspor Log QC (CSV)</button>' +
             '<button class="btn sm" type="button" data-act="exportPdf">Cetak / PDF</button>' +
           '</div></div>' +
           '<form id="rpProdForm" class="report-filter-bar mb no-print">' +
-            '<input type="text" id="rpProdQ" placeholder="Cari ID Produksi, Job, Buyer, Style, Line, Barcode, Operator" value="' + esc(f.prodQ) + '" style="flex:1;min-width:200px">' +
+            '<input type="text" id="rpProdQ" placeholder="Cari ID Produksi, Job, Buyer, Style, Line, Karton, Barcode, Operator" value="' + esc(f.prodQ) + '" style="flex:1;min-width:200px">' +
             '<select id="rpQcSt"><option value="">Semua Pos QC</option>' +
               ['INLINE_SEWING', 'ENDLINE_FINISHING', 'PACKING_AUDIT'].map(function (st) { return '<option value="' + st + '"' + (f.qcStation === st ? ' selected' : '') + '>' + qcStationLabel(st) + '</option>'; }).join('') +
             '</select>' +
@@ -5199,25 +5227,42 @@
             '</select>' +
             '<div class="report-btn-group"><button class="btn primary sm" type="submit">Terapkan</button><button class="btn sm" type="button" data-act="resetReportFilter">Reset</button></div>' +
           '</form>' +
-          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID Produksi</th><th>Job / Buyer / Style</th><th>Status</th><th>Acuan Approval</th><th>Issuing Line</th><th>Scrap / Retur</th><th>QC PASS / NG</th><th class="no-print">Aksi</th></tr></thead><tbody>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID &amp; Status</th><th>Job / Buyer / ETD</th><th>Order Ekspor</th><th>Jahit (Selesai / Sisa)</th><th>Packing (Selesai / Sisa)</th><th>Label (Keluar / Scrap)</th><th>QC PASS / NG</th><th class="no-print">Aksi</th></tr></thead><tbody>' +
           (prodRows.length ? prodRows.map(function (pr) {
+            var mx = computeProdMatrix(pr);
+            var tt = mx.totals;
             var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
             var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
             var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-            var retIn = iss.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+            var retIn = iss.filter(function (i) { return i.issueType === 'RETURN_LEFTOVER' || i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
             var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
             var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
             var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
             var qRate = qcs.length ? ((qPass / qcs.length) * 100).toFixed(1) + '%' : '-';
-            return '<tr><td><strong>' + esc(pr.id) + '</strong><div class="small muted">' + esc(pr.startedAt) + ' · ' + esc(pr.startedBy || '-') + '</div></td>' +
-              '<td><strong>' + esc(pr.jobCode) + '</strong> · ' + esc(pr.buyer) + '<div class="small muted">' + esc(pr.style) + ' · Target ' + Number(pr.targetQty || 0).toLocaleString('id-ID') + ' pcs</div></td>' +
-              '<td><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : (pr.status === 'QC Selesai' ? 'info' : 'warn')) + '">' + esc(pr.status) + '</span></td>' +
-              '<td class="small">' + (pr.approvedSrId ? '<span class="badge ok">✓ ' + esc(pr.approvedSrId) + '</span>' : '<span class="badge warn">Override: ' + esc(pr.overrideNote || '-') + '</span>') + '</td>' +
-              '<td><strong>' + bulkOut.toLocaleString('id-ID') + '</strong> pcs</td>' +
-              '<td>' + (scrapOut > 0 ? '<span class="badge warn">Scrap ' + scrapOut.toLocaleString('id-ID') + '</span> ' : '<span class="small muted">Scrap 0</span> ') + (retIn > 0 ? '<span class="badge info">Retur ' + retIn.toLocaleString('id-ID') + '</span>' : '') + '</td>' +
-              '<td><span class="badge ok">' + qPass.toLocaleString('id-ID') + ' PASS</span> ' + (qNg > 0 ? '<span class="badge ng">' + qNg.toLocaleString('id-ID') + ' NG</span>' : '<span class="badge">0 NG</span>') + '<div class="small muted">Pass Rate: ' + qRate + '</div></td>' +
+            return '<tr><td><strong>' + esc(pr.id) + '</strong><div><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : (pr.status === 'QC Selesai' ? 'info' : 'warn')) + '">' + esc(pr.status) + '</span></div></td>' +
+              '<td><strong>' + esc(pr.jobCode) + '</strong> · ' + esc(pr.buyer) + '<div class="small muted">' + esc(pr.style) + (pr.etdDate ? ' · ETD ' + esc(pr.etdDate) : '') + '</div><div class="small">' + (pr.approvedSrId ? '<span class="badge ok">✓ ' + esc(pr.approvedSrId) + '</span>' : '<span class="badge warn">Override</span>') + '</div></td>' +
+              '<td><strong>' + tt.buyerPoQty.toLocaleString('id-ID') + ' pcs</strong><div class="small muted">Target jahit: ' + tt.sewingTargetQty.toLocaleString('id-ID') + '</div></td>' +
+              '<td><strong>' + tt.sewGood.toLocaleString('id-ID') + '</strong> (' + tt.sewPct + '%)<div class="small ' + (tt.sewRemain > 0 ? 'muted' : '') + '">Sisa: <strong>' + tt.sewRemain.toLocaleString('id-ID') + '</strong></div></td>' +
+              '<td><strong>' + tt.packedPcs.toLocaleString('id-ID') + '</strong> (' + tt.packPct + '%)<div class="small muted">Sisa: <strong>' + tt.packRemain.toLocaleString('id-ID') + '</strong> · ' + tt.totalCartons + ' ktn</div></td>' +
+              '<td><strong>' + bulkOut.toLocaleString('id-ID') + '</strong> pcs<div class="small muted">' + (scrapOut > 0 ? 'Scrap ' + scrapOut : 'Scrap 0') + (retIn > 0 ? ' · Retur ' + retIn : '') + '</div></td>' +
+              '<td><span class="badge ok">' + qPass.toLocaleString('id-ID') + ' PASS</span> ' + (qNg > 0 ? '<span class="badge ng">' + qNg.toLocaleString('id-ID') + ' NG</span>' : '<span class="badge">0 NG</span>') + '<div class="small muted">Rate: ' + qRate + '</div></td>' +
               '<td class="no-print"><button class="btn sm" type="button" data-act="openProd" data-arg="' + esc(pr.id) + '">Buka</button></td></tr>';
           }).join('') : '<tr><td colspan="8" class="muted">Belum ada order produksi massal yang cocok dengan filter.</td></tr>') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="card mb">' +
+          '<h2 style="margin-bottom:8px">Export Packing List — Daftar Karton Ekspor (' + totalCartonsCount + ' Karton · ' + ctnRows.reduce(function (a, c) { return a + (Number(c.totalPcs) || 0); }, 0).toLocaleString('id-ID') + ' pcs)</h2>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>No. Karton &amp; Waktu</th><th>Job / Order</th><th>Jml Karton &amp; Tipe</th><th>Isi per Warna · Ukuran</th><th>Total Pcs</th><th>NW / GW (kg)</th><th>Status &amp; Verifikator</th></tr></thead><tbody>' +
+          (ctnRows.length ? ctnRows.slice(0, 150).map(function (c) {
+            var stCls = c.status === 'Siap Ekspor' ? 'ok' : (c.status === 'QC Lulus' ? 'info' : 'warn');
+            var itemsStr = (c.items || []).map(function (it) { return esc(it.color) + ' ' + esc(it.size) + ': ' + it.qtyPerCarton + '/ktn (' + it.totalQty + ' pcs)'; }).join('<br>');
+            return '<tr><td><strong>' + esc(c.cartonNo) + '</strong><div class="small muted">' + esc(c.createdAt) + '</div></td>' +
+              '<td><strong>' + esc(c.jobCode) + '</strong><div class="small muted">' + esc(c.prodId) + '</div></td>' +
+              '<td><strong>' + c.cartonCount + ' ktn</strong><div><span class="badge">' + esc(c.packingType) + '</span></div></td>' +
+              '<td class="small">' + itemsStr + '</td>' +
+              '<td><strong>' + Number(c.totalPcs || 0).toLocaleString('id-ID') + '</strong> pcs</td>' +
+              '<td class="small">' + (c.netWeight || c.grossWeight ? ('NW ' + c.netWeight + ' / GW ' + c.grossWeight) : '-') + '</td>' +
+              '<td><span class="badge ' + stCls + '">' + esc(c.status) + '</span><div class="small muted">Pack: ' + esc(c.packedBy) + (c.verifiedBy ? '<br>Verif: ' + esc(c.verifiedBy) : '') + '</div></td></tr>';
+          }).join('') : '<tr><td colspan="7" class="muted">Belum ada catatan karton packing ekspor.</td></tr>') + '</tbody></table></div>' +
         '</div>' +
         '<div class="card mb">' +
           '<h2 style="margin-bottom:8px">Riwayat Issuing, Penggantian &amp; Retur Label Line (' + issRows.length + ')</h2>' +
@@ -5553,19 +5598,43 @@
 
   function exportProdSummaryCsv() {
     var rows = filteredProdOrdersReport();
-    var head = ['ID Produksi', 'Mulai', 'Dimulai Oleh', 'Job', 'Buyer', 'Style', 'Target Qty', 'Status', 'Acuan Approval SR', 'Catatan Override', 'Issuing Line (pcs)', 'Scrap Line (pcs)', 'Retur Gudang (pcs)', 'QC PASS', 'QC NG', 'QC Pass Rate (%)'];
+    var head = ['ID Produksi', 'Mulai', 'Job', 'Buyer PO', 'Buyer', 'Style', 'ETD', 'Destinasi', 'Status', 'Order Ekspor (pcs)', 'Target Jahit (pcs)', 'Sudah Jahit (pcs)', 'Sisa Jahit (pcs)', 'Sudah Packing (pcs)', 'Sisa Packing (pcs)', 'Total Karton', 'Issuing Label (pcs)', 'Scrap Label (pcs)', 'Retur Label (pcs)', 'QC PASS', 'QC NG', 'QC Pass Rate (%)'];
     var data = rows.map(function (pr) {
+      var mx = computeProdMatrix(pr);
+      var tt = mx.totals;
       var iss = (state.labelIssuances || []).filter(function (i) { return i.prodId === pr.id; });
       var bulkOut = iss.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
       var scrapOut = iss.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
-      var retIn = iss.filter(function (i) { return i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
+      var retIn = iss.filter(function (i) { return i.issueType === 'RETURN_LEFTOVER' || i.issueType === 'LINE_RETURN'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
       var qcs = (state.qcScans || []).filter(function (q) { return q.prodId === pr.id; });
       var qPass = qcs.filter(function (q) { return q.result === 'PASS'; }).length;
       var qNg = qcs.filter(function (q) { return q.result === 'NG'; }).length;
       var qRate = qcs.length ? ((qPass / qcs.length) * 100).toFixed(1) : '0.0';
-      return [pr.id, pr.startedAt, pr.startedBy || '', pr.jobCode, pr.buyer, pr.style, pr.targetQty || 0, pr.status, pr.approvedSrId || '', pr.overrideNote || '', bulkOut, scrapOut, retIn, qPass, qNg, qRate];
+      return [pr.id, pr.startedAt, pr.jobCode, pr.buyerPo || '', pr.buyer, pr.style, pr.etdDate || '', pr.destination || '', pr.status, tt.buyerPoQty, tt.sewingTargetQty, tt.sewGood, tt.sewRemain, tt.packedPcs, tt.packRemain, tt.totalCartons, bulkOut, scrapOut, retIn, qPass, qNg, qRate];
     });
-    downloadCsvFile('laporan-rekap-produksi-' + today() + '.csv', head, data, 'Ekspor laporan Rekap Produksi CSV');
+    downloadCsvFile('laporan-rekap-produksi-ekspor-' + today() + '.csv', head, data, 'Ekspor laporan Rekap Produksi & Ekspor CSV');
+  }
+
+  function exportCartonsCsv() {
+    var f = ensureReportFilter();
+    var prodRows = filteredProdOrdersReport();
+    var prodMap = {};
+    prodRows.forEach(function (p) { prodMap[p.id] = p; });
+    var ctns = (state.exportCartons || []).filter(function (c) {
+      if (!f.prodQ) return true;
+      if (prodMap[c.prodId]) return true;
+      var hay = (c.id + ' ' + c.prodId + ' ' + c.jobCode + ' ' + c.cartonNo + ' ' + c.status + ' ' + c.packedBy).toLowerCase();
+      return hay.indexOf(f.prodQ.toLowerCase()) !== -1;
+    });
+    var head = ['ID', 'Waktu', 'ID Produksi', 'Job', 'Buyer', 'Style', 'No. Karton', 'Jumlah Karton', 'Tipe', 'Warna', 'Ukuran', 'Qty / Karton', 'Total Pcs', 'NW (kg)', 'GW (kg)', 'Status', 'Petugas Packing', 'Verifikator QC', 'Catatan'];
+    var data = [];
+    ctns.forEach(function (c) {
+      var pr = prodMap[c.prodId] || (state.productionOrders || []).filter(function (x) { return x.id === c.prodId; })[0] || {};
+      (c.items || []).forEach(function (it) {
+        data.push([c.id, c.createdAt, c.prodId, c.jobCode, pr.buyer || '', pr.style || '', c.cartonNo, c.cartonCount, c.packingType, it.color, it.size, it.qtyPerCarton, it.totalQty, c.netWeight || 0, c.grossWeight || 0, c.status, c.packedBy, c.verifiedBy || '', c.note || '']);
+      });
+    });
+    downloadCsvFile('export-packing-list-' + today() + '.csv', head, data, 'Ekspor Export Packing List CSV');
   }
 
   function exportIssuanceCsv() {
@@ -5761,6 +5830,132 @@
     return rows;
   }
 
+  function computeProdMatrix(prod) {
+    var targets = (state.productionTargets || []).filter(function (t) { return t.prodId === prod.id; });
+    var outputs = (state.productionOutputs || []).filter(function (o) { return o.prodId === prod.id; });
+    var cartons = (state.exportCartons || []).filter(function (c) { return c.prodId === prod.id; });
+    var issList = (state.labelIssuances || []).filter(function (i) { return i.prodId === prod.id && i.issueType === 'BULK_ISSUE'; });
+    var jobPos = (state.pos || []).filter(function (p) { return p.jobCode === prod.jobCode; });
+    var primaryVpo = jobPos.filter(function (p) { return /^1K/i.test(p.vpoNumber || p.poNumber); })[0]
+      || jobPos.filter(function (p) { return /^1A|^2A/i.test(p.vpoNumber || p.poNumber); })[0]
+      || jobPos[0] || null;
+    var tol = prod.tolerancePct !== undefined && prod.tolerancePct !== null ? Number(prod.tolerancePct) : 3;
+    var defPpc = Number(prod.pcsPerCarton) || 24;
+    var hasSavedTargets = targets.length > 0;
+
+    var map = {};
+    var orderKeys = [];
+    function ensureSku(col, sz, bQty, sQty, ppc) {
+      var cStr = String(col || '-').trim();
+      var sStr = String(sz || 'ALL').trim();
+      var k = cStr.toUpperCase() + '||' + R.normalizeSize(sStr);
+      if (!map[k]) {
+        orderKeys.push(k);
+        map[k] = {
+          color: cStr, size: sStr,
+          buyerPoQty: 0, sewingTargetQty: 0, pcsPerCarton: ppc || defPpc,
+          cutGood: 0, sewGood: 0, sewReject: 0, finGood: 0,
+          packedPcs: 0, qcVerifiedPacked: 0, labelIssued: 0
+        };
+      }
+      if (bQty !== undefined) map[k].buyerPoQty = Number(bQty) || 0;
+      if (sQty !== undefined) map[k].sewingTargetQty = Number(sQty) || 0;
+      if (ppc) map[k].pcsPerCarton = Number(ppc) || defPpc;
+      return map[k];
+    }
+
+    if (hasSavedTargets) {
+      targets.forEach(function (t) {
+        ensureSku(t.color, t.size, t.buyerPoQty, t.sewingTargetQty, t.pcsPerCarton);
+      });
+    } else if (primaryVpo && Array.isArray(primaryVpo.items)) {
+      primaryVpo.items.forEach(function (it) {
+        var col = it.color || primaryVpo.color || '-';
+        var sz = it.size || 'ALL';
+        var gQty = Number(it.garmentQty) || Number(it.qty) || 0;
+        var row = ensureSku(col, sz);
+        row.buyerPoQty += gQty;
+        row.sewingTargetQty = Math.ceil(row.buyerPoQty * (1 + (Number(prod.sewingBufferPct) || 2) / 100));
+      });
+    }
+
+    outputs.forEach(function (o) {
+      var r = ensureSku(o.color, o.size);
+      if (o.stage === 'CUTTING') r.cutGood += Number(o.qtyGood) || 0;
+      else if (o.stage === 'FINISHING') r.finGood += Number(o.qtyGood) || 0;
+      else {
+        r.sewGood += Number(o.qtyGood) || 0;
+        r.sewReject += Number(o.qtyReject) || 0;
+      }
+    });
+
+    cartons.forEach(function (c) {
+      var verified = c.status === 'QC Lulus' || c.status === 'Siap Ekspor';
+      (c.items || []).forEach(function (it) {
+        var r = ensureSku(it.color, it.size);
+        var q = Number(it.totalQty) || ((Number(it.qtyPerCarton) || 0) * (Number(c.cartonCount) || 1));
+        r.packedPcs += q;
+        if (verified) r.qcVerifiedPacked += q;
+      });
+    });
+
+    // Hitung label yang dikeluarkan untuk SKU (utamakan VPO utama agar tidak dobel hitung antar VPO label)
+    var issPoMap = {};
+    issList.forEach(function (li) {
+      var k = String(li.color || '-').trim().toUpperCase() + '||' + R.normalizeSize(li.size || 'ALL');
+      issPoMap[k] = issPoMap[k] || {};
+      issPoMap[k][li.poNumber] = (issPoMap[k][li.poNumber] || 0) + (Number(li.qty) || 0);
+    });
+
+    var rows = orderKeys.map(function (k) {
+      var r = map[k];
+      if (issPoMap[k]) {
+        if (primaryVpo && issPoMap[k][primaryVpo.poNumber]) {
+          r.labelIssued = issPoMap[k][primaryVpo.poNumber];
+        } else {
+          var poVals = Object.keys(issPoMap[k]).map(function (pn) { return issPoMap[k][pn]; });
+          r.labelIssued = Math.max.apply(null, poVals);
+        }
+      }
+      r.sewRemain = Math.max(0, r.sewingTargetQty - r.sewGood);
+      r.packRemain = Math.max(0, r.buyerPoQty - r.packedPcs);
+      r.estCartons = r.buyerPoQty > 0 ? Math.ceil(r.buyerPoQty / Math.max(1, r.pcsPerCarton)) : 0;
+      r.minExport = Math.floor(r.buyerPoQty * (1 - tol / 100));
+      r.maxExport = Math.ceil(r.buyerPoQty * (1 + tol / 100));
+      if (r.buyerPoQty <= 0) r.exportStatus = 'NONE';
+      else if (r.packedPcs > r.maxExport) r.exportStatus = 'OVER';
+      else if (r.packedPcs >= r.minExport) r.exportStatus = 'READY';
+      else r.exportStatus = 'SHORT';
+      return r;
+    });
+
+    var totals = rows.reduce(function (a, r) {
+      a.buyerPoQty += r.buyerPoQty;
+      a.sewingTargetQty += r.sewingTargetQty;
+      a.estCartons += r.estCartons;
+      a.cutGood += r.cutGood;
+      a.sewGood += r.sewGood;
+      a.sewReject += r.sewReject;
+      a.finGood += r.finGood;
+      a.sewRemain += r.sewRemain;
+      a.packedPcs += r.packedPcs;
+      a.qcVerifiedPacked += r.qcVerifiedPacked;
+      a.packRemain += r.packRemain;
+      return a;
+    }, {
+      buyerPoQty: 0, sewingTargetQty: 0, estCartons: 0,
+      cutGood: 0, sewGood: 0, sewReject: 0, finGood: 0, sewRemain: 0,
+      packedPcs: 0, qcVerifiedPacked: 0, packRemain: 0
+    });
+    totals.totalCartons = cartons.reduce(function (a, c) { return a + (Number(c.cartonCount) || 1); }, 0);
+    totals.verifiedCartons = cartons.filter(function (c) { return c.status !== 'Dipacking'; }).reduce(function (a, c) { return a + (Number(c.cartonCount) || 1); }, 0);
+    totals.totalGw = Number(cartons.reduce(function (a, c) { return a + ((Number(c.grossWeight) || 0) * (Number(c.cartonCount) || 1)); }, 0).toFixed(2));
+    totals.totalNw = Number(cartons.reduce(function (a, c) { return a + ((Number(c.netWeight) || 0) * (Number(c.cartonCount) || 1)); }, 0).toFixed(2));
+    totals.sewPct = totals.sewingTargetQty > 0 ? Math.min(100, Math.round((totals.sewGood / totals.sewingTargetQty) * 100)) : 0;
+    totals.packPct = totals.buyerPoQty > 0 ? Math.min(100, Math.round((totals.packedPcs / totals.buyerPoQty) * 100)) : 0;
+    return { rows: rows, totals: totals, hasSavedTargets: hasSavedTargets, outputs: outputs, cartons: cartons };
+  }
+
   function viewProduction() {
     var prods = state.productionOrders || [];
     var jobsMap = {};
@@ -5779,10 +5974,13 @@
     var activeProd = prods.filter(function (p) { return p.id === state.prodSelected; })[0] || null;
     var canManageProd = canAct('production', 'manage') || role() === 'admin' || role() === 'marketing';
     var canIssue = canAct('production', 'issue') || canManageProd;
-    var canLine = canAct('production', 'line') || canIssue;
+    var canLine = canAct('production', 'line') || canManageProd;
+    var canPack = canLine || canAct('qc', 'act');
+    var canVerifyCtn = canAct('qc', 'act') || canManageProd;
+    var pTab = state.prodDetailTab || 'plan';
 
     var startCards = unstartedJobs.length ?
-      '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">🚦 Job Siap Aktivasi Produksi Massal</h2><span class="small muted">Default memerlukan Sample Approved by Buyer · Tersedia opsi Override untuk Marketing/Admin</span></div>' +
+      '<div class="card mb"><div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">🚦 Job Siap Aktivasi Produksi &amp; Packing Ekspor</h2><span class="small muted">Default memerlukan Sample Approved by Buyer · Tersedia opsi Override untuk Marketing/Admin</span></div>' +
       '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Job &amp; Buyer</th><th>Style</th><th>Status Approval Sample</th><th>Aksi</th></tr></thead><tbody>' +
       unstartedJobs.map(function (j) {
         var approvedSr = (state.srs || []).filter(function (s) {
@@ -5801,6 +5999,8 @@
 
     var detailHtml = '';
     if (activeProd) {
+      var mx = computeProdMatrix(activeProd);
+      var tt = mx.totals;
       var stockRows = computeJobStockRows(activeProd.jobCode);
       var issRows = (state.labelIssuances || []).filter(function (i) { return i.prodId === activeProd.id; });
       var qcRows = (state.qcScans || []).filter(function (q) { return q.prodId === activeProd.id; });
@@ -5809,50 +6009,147 @@
       var totalLineOut = issRows.filter(function (i) { return i.issueType === 'BULK_ISSUE'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
       var totalLineScrap = issRows.filter(function (i) { return i.issueType === 'LINE_REPLACEMENT'; }).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
 
+      var exportMetaBanner = '<div class="notice small mb" style="background:#f8fafc;border-color:#cbd5e1">' +
+        '<div class="row between" style="gap:8px;flex-wrap:wrap">' +
+        '<div><strong>📋 Acuan Ekspor (Marketing):</strong> ' +
+        'Buyer PO: <strong>' + esc(activeProd.buyerPo || '-') + '</strong> · ' +
+        'ETD / Ex-Factory: <strong>' + esc(activeProd.etdDate || 'Belum diisi') + '</strong> · ' +
+        'Destinasi: <strong>' + esc(activeProd.destination || '-') + '</strong> · ' +
+        'Toleransi: <strong>±' + Number(activeProd.tolerancePct || 3) + '%</strong> · ' +
+        'Packing: <strong>' + esc(activeProd.packingMode || 'SOLID') + ' (' + (activeProd.pcsPerCarton || 24) + ' pcs/ktn)</strong>' +
+        (activeProd.planNote ? '<div class="muted" style="margin-top:3px">Catatan Marketing: ' + esc(activeProd.planNote) + '</div>' : '') +
+        (!mx.hasSavedTargets ? '<div style="margin-top:4px;color:#b45309">⚠ Target baju masih estimasi otomatis dari VPO label. Marketing disarankan memverifikasi angka PO Baju Buyer melalui tombol <strong>Atur Target Baju &amp; Packing</strong>.</div>' : '') +
+        '</div>' +
+        (canManageProd ? '<button class="btn sm primary" type="button" data-act="openProdTargetModal" data-arg="' + esc(activeProd.id) + '">📋 Atur Target Baju &amp; Packing (Marketing)</button>' : '') +
+        '</div></div>';
+
+      var subTabs = '<div class="tabs mb">' +
+        '<button type="button" class="tab' + (pTab === 'plan' ? ' active' : '') + '" data-act="prodDetailTab" data-arg="plan">🎯 Target Jahit &amp; Progres Ekspor (' + mx.rows.length + ' SKU)</button>' +
+        '<button type="button" class="tab' + (pTab === 'packing' ? ' active' : '') + '" data-act="prodDetailTab" data-arg="packing">📦 Packing List Karton (' + tt.totalCartons + ' ktn)</button>' +
+        '<button type="button" class="tab' + (pTab === 'labels' ? ' active' : '') + '" data-act="prodDetailTab" data-arg="labels">🏷 Stok &amp; Issuing Label (' + issRows.length + ')</button>' +
+        '</div>';
+
+      var tabBody = '';
+      if (pTab === 'packing') {
+        tabBody = '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+          '<div><h3 style="margin:0">📦 Daftar Karton Packing Ekspor</h3>' +
+          '<div class="small muted">Total: <strong>' + tt.totalCartons + ' karton</strong> (' + tt.verifiedCartons + ' QC Lulus/Siap Ekspor) · <strong>' + tt.packedPcs.toLocaleString('id-ID') + ' pcs</strong> · NW ' + tt.totalNw + ' kg / GW ' + tt.totalGw + ' kg</div></div>' +
+          '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+            (canPack ? '<button class="btn sm primary" type="button" data-act="openExportCartonModal" data-arg="' + esc(activeProd.id) + '">+ Catat Packing Karton Ekspor</button>' : '') +
+            '<button class="btn sm" type="button" data-act="exportCartonsCsv">Ekspor Packing List (CSV)</button>' +
+          '</div></div>' +
+          '<div class="table-wrap"><table class="wide-table"><thead><tr><th>No. Karton</th><th>Jml &amp; Tipe</th><th>Isi per Warna · Ukuran</th><th>Total Pcs</th><th>Berat (NW/GW)</th><th>Status</th><th>Petugas</th><th>Aksi</th></tr></thead><tbody>' +
+          (mx.cartons.length ? mx.cartons.map(function (c) {
+            var stCls = c.status === 'Siap Ekspor' ? 'ok' : (c.status === 'QC Lulus' ? 'info' : 'warn');
+            var itemsHtml = (c.items || []).map(function (it) {
+              return esc(it.color) + ' · <strong>' + esc(it.size) + '</strong>: ' + it.qtyPerCarton + '/ktn (' + Number(it.totalQty || 0).toLocaleString('id-ID') + ' pcs)';
+            }).join('<br>');
+            return '<tr><td><strong>' + esc(c.cartonNo) + '</strong><div class="small muted">' + esc(c.createdAt) + '</div></td>' +
+              '<td><strong>' + c.cartonCount + ' ktn</strong><div><span class="badge">' + esc(c.packingType) + '</span></div></td>' +
+              '<td class="small">' + itemsHtml + (c.note ? '<div class="muted">' + esc(c.note) + '</div>' : '') + '</td>' +
+              '<td><strong>' + Number(c.totalPcs || 0).toLocaleString('id-ID') + '</strong> pcs</td>' +
+              '<td class="small">' + (c.netWeight || c.grossWeight ? ('NW ' + c.netWeight + ' kg<br>GW ' + c.grossWeight + ' kg') : '-') + '</td>' +
+              '<td><span class="badge ' + stCls + '">' + esc(c.status) + '</span>' + (c.verifiedBy ? '<div class="small muted">' + esc(c.verifiedBy) + '</div>' : '') + '</td>' +
+              '<td class="small">' + esc(c.packedBy) + '</td>' +
+              '<td><div class="row" style="gap:4px;flex-wrap:wrap">' +
+                (canVerifyCtn && c.status === 'Dipacking' ? '<button class="btn sm ok" type="button" data-act="setCartonStatus" data-arg="' + esc(c.id + '|QC Lulus') + '">✓ QC Lulus</button>' : '') +
+                (canManageProd && c.status !== 'Siap Ekspor' ? '<button class="btn sm primary" type="button" data-act="setCartonStatus" data-arg="' + esc(c.id + '|Siap Ekspor') + '">✈ Siap Ekspor</button>' : '') +
+                (canLine ? '<button class="btn sm" type="button" data-act="delExportCarton" data-arg="' + esc(c.id) + '" title="Hapus karton">✕</button>' : '') +
+              '</div></td></tr>';
+          }).join('') : '<tr><td colspan="8" class="muted">Belum ada karton ekspor dicatat. Klik <strong>+ Catat Packing Karton Ekspor</strong> untuk mulai mencatat hasil packing.</td></tr>') +
+          '</tbody></table></div>';
+      } else if (pTab === 'labels') {
+        tabBody = '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+          '<h3 style="margin:0">📊 Saldo Stok Label Gudang per VPO &amp; Ukuran (Titik 5)</h3>' +
+          '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+            (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' : '') +
+            (canLine ? '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
+              '<button class="btn sm" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|RETURN_LEFTOVER') + '">↩ Retur Sisa</button>' : '') +
+          '</div></div>' +
+          '<div class="table-wrap mb"><table class="wide-table"><thead><tr><th>VPO &amp; Jenis Label</th><th>Warna · Ukuran</th><th>UPC</th><th>Order PO</th><th>Sample (+RPL)</th><th>Keluar Line</th><th>Scrap Line</th><th>Retur</th><th>Sisa Stok</th></tr></thead><tbody>' +
+          stockRows.map(function (r) {
+            return '<tr><td><strong>' + esc(r.poNumber) + '</strong><div class="small muted">' + esc(r.labelType) + '</div></td>' +
+              '<td>' + esc(r.color) + ' · <strong>' + esc(r.size) + '</strong></td>' +
+              '<td class="small">' + (r.upc ? '<code>' + esc(r.upc) + '</code>' : '<span class="muted">Visual</span>') + '</td>' +
+              '<td>' + r.orderQty.toLocaleString('id-ID') + (r.received ? '' : ' <span class="badge warn">Belum terima</span>') + '</td>' +
+              '<td>' + r.sampleQty.toLocaleString('id-ID') + '</td>' +
+              '<td><strong>' + r.lineOut.toLocaleString('id-ID') + '</strong></td>' +
+              '<td>' + (r.lineScrap ? '<span class="badge warn">' + r.lineScrap + '</span>' : '0') + '</td>' +
+              '<td>' + r.retIn + '</td>' +
+              '<td><span class="badge ' + (r.remain < 0 ? 'ng' : 'ok') + '">' + r.remain.toLocaleString('id-ID') + '</span></td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          '<h3 class="mt">📋 Riwayat Pengeluaran / Penggantian / Retur Label (' + issRows.length + ')</h3>' +
+          (issRows.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Jenis</th><th>Line</th><th>VPO · Warna · Ukuran</th><th>Qty</th><th>Verifikasi Barcode</th><th>Petugas / Penerima</th></tr></thead><tbody>' +
+            issRows.map(function (li) {
+              var tBadge = li.issueType === 'LINE_REPLACEMENT' ? '<span class="badge warn">Penggantian Line</span>' : (li.issueType === 'RETURN_LEFTOVER' ? '<span class="badge info">Retur Sisa</span>' : '<span class="badge ok">Issuing Bulk</span>');
+              return '<tr><td class="small">' + esc(li.createdAt) + '</td><td>' + tBadge + (li.reason ? '<div class="small muted">' + esc(li.reason) + '</div>' : '') + '</td><td><strong>' + esc(li.lineName) + '</strong></td>' +
+                '<td>' + esc(li.poNumber) + '<div class="small muted">' + esc(li.color) + ' · <strong>' + esc(li.size) + '</strong></div></td>' +
+                '<td><strong>' + Number(li.qty).toLocaleString('id-ID') + '</strong></td>' +
+                '<td class="small">' + (li.scannedUpc ? '<code>' + esc(li.scannedUpc) + '</code> <span class="badge ok">✓</span>' : '<span class="muted">Visual</span>') + '</td>' +
+                '<td class="small">' + esc(li.issuedBy) + (li.receivedBy ? ' → ' + esc(li.receivedBy) : '') + '</td></tr>';
+            }).join('') + '</tbody></table></div>' : '<p class="small muted">Belum ada pengeluaran label ke line produksi.</p>');
+      } else {
+        tabBody = '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+          '<h3 style="margin:0">🎯 Matriks Jumlah Baju Dijahit &amp; Packing Ekspor per Warna / Ukuran</h3>' +
+          '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+            (canLine ? '<button class="btn sm primary" type="button" data-act="openProdOutputModal" data-arg="' + esc(activeProd.id) + '">+ Catat Output Jahit / Cutting</button>' : '') +
+            (canPack ? '<button class="btn sm ok" type="button" data-act="openExportCartonModal" data-arg="' + esc(activeProd.id) + '">+ Catat Packing Karton</button>' : '') +
+          '</div></div>' +
+          '<div class="table-wrap mb"><table class="wide-table"><thead><tr><th>Warna · Ukuran</th><th>Order Ekspor (Buyer PO)</th><th>Target Jahit</th><th>Cutting</th><th>Hasil Jahit (Reject)</th><th>Sisa Harus Dijahit</th><th>Sudah Packing</th><th>Sisa Harus Packing</th><th>Label Keluar</th><th>Status Ekspor</th></tr></thead><tbody>' +
+          (mx.rows.length ? mx.rows.map(function (r) {
+            var stBadge = r.exportStatus === 'READY'
+              ? '<span class="badge ok">✓ Dalam Toleransi</span>'
+              : (r.exportStatus === 'OVER' ? '<span class="badge warn">⚠ Over Toleransi</span>' : '<span class="badge">Kurang ' + r.packRemain.toLocaleString('id-ID') + '</span>');
+            return '<tr><td><strong>' + esc(r.color) + '</strong> · <span class="badge info">' + esc(r.size) + '</span><div class="small muted">' + r.pcsPerCarton + ' pcs/ktn (est. ' + r.estCartons + ' ktn)</div></td>' +
+              '<td><strong>' + r.buyerPoQty.toLocaleString('id-ID') + '</strong><div class="small muted">Min ' + r.minExport + ' – Max ' + r.maxExport + '</div></td>' +
+              '<td>' + r.sewingTargetQty.toLocaleString('id-ID') + '</td>' +
+              '<td class="small">' + r.cutGood.toLocaleString('id-ID') + '</td>' +
+              '<td><strong>' + r.sewGood.toLocaleString('id-ID') + '</strong>' + (r.sewReject > 0 ? ' <span class="badge ng">Rej ' + r.sewReject + '</span>' : '') + '</td>' +
+              '<td>' + (r.sewRemain > 0 ? '<span class="badge warn"><strong>' + r.sewRemain.toLocaleString('id-ID') + ' pcs</strong></span>' : '<span class="badge ok">✓ Selesai</span>') + '</td>' +
+              '<td><strong>' + r.packedPcs.toLocaleString('id-ID') + '</strong>' + (r.qcVerifiedPacked > 0 ? '<div class="small muted">QC OK: ' + r.qcVerifiedPacked.toLocaleString('id-ID') + '</div>' : '') + '</td>' +
+              '<td>' + (r.packRemain > 0 ? '<span class="badge info"><strong>' + r.packRemain.toLocaleString('id-ID') + ' pcs</strong></span>' : '<span class="badge ok">✓ Lengkap</span>') + '</td>' +
+              '<td class="small">' + r.labelIssued.toLocaleString('id-ID') + (r.labelIssued < r.packedPcs ? ' <span class="badge warn" title="Packing melebihi label keluar">!</span>' : '') + '</td>' +
+              '<td>' + stBadge + '</td></tr>';
+          }).join('') +
+          '<tr style="background:#f1f5f9;font-weight:700"><td>TOTAL (' + mx.rows.length + ' SKU)</td><td>' + tt.buyerPoQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.sewingTargetQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.cutGood.toLocaleString('id-ID') + '</td><td>' + tt.sewGood.toLocaleString('id-ID') + (tt.sewReject ? ' (Rej ' + tt.sewReject + ')' : '') + '</td><td>' + tt.sewRemain.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packedPcs.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packRemain.toLocaleString('id-ID') + ' pcs</td><td>' + totalLineOut.toLocaleString('id-ID') + '</td><td>' + tt.packPct + '%</td></tr>'
+          : '<tr><td colspan="10" class="muted">Belum ada target warna &amp; ukuran. Marketing dapat mengisi melalui tombol <strong>Atur Target Baju &amp; Packing</strong>.</td></tr>') +
+          '</tbody></table></div>' +
+          '<h3 class="mt">🧵 Riwayat Input Output Harian (Cutting / Jahit / Finishing · ' + mx.outputs.length + ')</h3>' +
+          (mx.outputs.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Tanggal</th><th>Tahap</th><th>Line</th><th>Warna · Ukuran</th><th>Qty OK</th><th>Qty Reject</th><th>Catatan &amp; Petugas</th><th>Aksi</th></tr></thead><tbody>' +
+            mx.outputs.slice(0, 60).map(function (o) {
+              var stgCls = o.stage === 'SEWING' ? 'ok' : (o.stage === 'CUTTING' ? 'info' : 'accent');
+              return '<tr><td class="small">' + esc(o.workDate) + '<div class="muted">' + esc(o.createdAt) + '</div></td>' +
+                '<td><span class="badge ' + stgCls + '">' + esc(o.stage) + '</span></td>' +
+                '<td><strong>' + esc(o.lineName) + '</strong></td>' +
+                '<td>' + esc(o.color) + ' · <strong>' + esc(o.size) + '</strong></td>' +
+                '<td><strong>' + Number(o.qtyGood || 0).toLocaleString('id-ID') + '</strong> pcs</td>' +
+                '<td>' + (o.qtyReject > 0 ? '<span class="badge ng">' + o.qtyReject + '</span>' : '0') + '</td>' +
+                '<td class="small">' + esc(o.recordedBy) + (o.note ? '<div class="muted">' + esc(o.note) + '</div>' : '') + '</td>' +
+                '<td>' + (canLine ? '<button class="btn sm" type="button" data-act="delProdOutput" data-arg="' + esc(o.id) + '" title="Hapus catatan">✕</button>' : '') + '</td></tr>';
+            }).join('') + '</tbody></table></div>' : '<p class="small muted">Belum ada input output jahit/cutting. Bagian Produksi dapat mencatat hasil harian melalui tombol <strong>+ Catat Output Jahit / Cutting</strong>.</p>');
+      }
+
       detailHtml = '<div class="card">' +
         '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
         '<div><h2 style="margin:0">' + esc(activeProd.id) + ' · Job ' + esc(activeProd.jobCode) + ' (' + esc(activeProd.buyer) + ')</h2>' +
-        '<div class="small muted">Style <strong>' + esc(activeProd.style) + '</strong> · Target ' + Number(activeProd.targetQty || 0).toLocaleString('id-ID') + ' pcs · ' +
+        '<div class="small muted">Style <strong>' + esc(activeProd.style) + '</strong> · ' +
         (activeProd.approvedSrId ? '<span class="badge ok">✓ Ref. ' + esc(activeProd.approvedSrId) + ' Approved</span>' : '<span class="badge warn">⚠ Override: ' + esc(activeProd.overrideNote) + '</span>') + '</div></div>' +
         '<div class="row" style="gap:6px;flex-wrap:wrap">' +
-        (canIssue ? '<button class="btn sm primary" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|BULK_ISSUE') + '">📦 Keluarkan Label ke Line</button>' : '') +
-        (canLine ? '<button class="btn sm warn" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|LINE_REPLACEMENT') + '">↻ Penggantian Line</button>' +
-          '<button class="btn sm" data-act="openIssueModal" data-arg="' + esc(activeProd.id + '|RETURN_LEFTOVER') + '">↩ Retur Sisa</button>' : '') +
         (can('qc') ? '<button class="btn sm ok" data-act="openQcForProd" data-arg="' + esc(activeProd.id) + '">🔍 Buka Pos QC →</button>' : '') +
         '</div></div>' +
-        '<div class="grid g4 mb" style="gap:10px">' +
-        kpi(totalLineOut.toLocaleString('id-ID'), 'Label Keluar ke Line') +
-        kpi(totalLineScrap.toLocaleString('id-ID'), 'Penggantian / Scrap Line') +
-        kpi(totalPass.toLocaleString('id-ID'), 'Lolos Scan QC (PASS)') +
-        kpi(totalNg.toLocaleString('id-ID'), 'Temuan QC (NG / Reject)') +
+        exportMetaBanner +
+        '<div class="grid g4 mb report-kpi-grid" style="gap:10px">' +
+          reportKpiCard(tt.buyerPoQty.toLocaleString('id-ID') + ' pcs', 'Order Ekspor (Buyer PO)', 'Est. ' + tt.estCartons + ' karton · Target jahit ' + tt.sewingTargetQty.toLocaleString('id-ID') + ' pcs', 'info') +
+          reportKpiCard(tt.sewGood.toLocaleString('id-ID') + ' (' + tt.sewPct + '%)', 'Sudah Dijahit (Sewing)', 'Sisa harus dijahit: ' + tt.sewRemain.toLocaleString('id-ID') + ' pcs' + (tt.sewReject ? ' · Reject ' + tt.sewReject : ''), tt.sewRemain > 0 ? 'warn' : 'ok') +
+          reportKpiCard(tt.packedPcs.toLocaleString('id-ID') + ' (' + tt.packPct + '%)', 'Sudah Packing Ekspor', 'Sisa harus packing: ' + tt.packRemain.toLocaleString('id-ID') + ' pcs · ' + tt.totalCartons + ' ktn', tt.packRemain > 0 ? 'accent' : 'ok') +
+          reportKpiCard(totalPass.toLocaleString('id-ID') + ' PASS / ' + totalNg + ' NG', 'QC & Issuing Label', 'Label keluar: ' + totalLineOut.toLocaleString('id-ID') + ' · Scrap: ' + totalLineScrap, totalNg > 0 ? 'ng' : 'ok') +
         '</div>' +
-        (canManageProd ? '<div class="row mb" style="gap:6px;align-items:center"><span class="small muted">Ubah status order:</span>' +
+        (canManageProd ? '<div class="row mb" style="gap:6px;align-items:center;flex-wrap:wrap"><span class="small muted">Status order:</span>' +
           ['Berjalan', 'QC Selesai', 'Tutup / Ekspor'].map(function (st) {
             return '<button class="btn sm' + (activeProd.status === st ? ' primary' : '') + '" data-act="setProdStatus" data-arg="' + esc(activeProd.id + '|' + st) + '">' + esc(st) + '</button>';
           }).join('') + '</div>' : '') +
-        '<h3 class="mt">📊 Saldo Stok Label Gudang per VPO &amp; Ukuran (Titik 5)</h3>' +
-        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>VPO &amp; Jenis Label</th><th>Warna · Ukuran</th><th>UPC</th><th>Order PO</th><th>Sample (+RPL)</th><th>Keluar Line</th><th>Scrap Line</th><th>Retur</th><th>Sisa Stok</th></tr></thead><tbody>' +
-        stockRows.map(function (r) {
-          return '<tr><td><strong>' + esc(r.poNumber) + '</strong><div class="small muted">' + esc(r.labelType) + '</div></td>' +
-            '<td>' + esc(r.color) + ' · <strong>' + esc(r.size) + '</strong></td>' +
-            '<td class="small">' + (r.upc ? '<code>' + esc(r.upc) + '</code>' : '<span class="muted">Visual</span>') + '</td>' +
-            '<td>' + r.orderQty.toLocaleString('id-ID') + (r.received ? '' : ' <span class="badge warn">Belum terima</span>') + '</td>' +
-            '<td>' + r.sampleQty.toLocaleString('id-ID') + '</td>' +
-            '<td><strong>' + r.lineOut.toLocaleString('id-ID') + '</strong></td>' +
-            '<td>' + (r.lineScrap ? '<span class="badge warn">' + r.lineScrap + '</span>' : '0') + '</td>' +
-            '<td>' + r.retIn + '</td>' +
-            '<td><span class="badge ' + (r.remain < 0 ? 'ng' : 'ok') + '">' + r.remain.toLocaleString('id-ID') + '</span></td></tr>';
-        }).join('') + '</tbody></table></div>' +
-        '<h3 class="mt">📋 Riwayat Pengeluaran / Penggantian / Retur Label (' + issRows.length + ')</h3>' +
-        (issRows.length ? '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Waktu</th><th>Jenis</th><th>Line</th><th>VPO · Warna · Ukuran</th><th>Qty</th><th>Verifikasi Barcode</th><th>Petugas / Penerima</th></tr></thead><tbody>' +
-          issRows.map(function (li) {
-            var tBadge = li.issueType === 'LINE_REPLACEMENT' ? '<span class="badge warn">Penggantian Line</span>' : (li.issueType === 'RETURN_LEFTOVER' ? '<span class="badge info">Retur Sisa</span>' : '<span class="badge ok">Issuing Bulk</span>');
-            return '<tr><td class="small">' + esc(li.createdAt) + '</td><td>' + tBadge + (li.reason ? '<div class="small muted">' + esc(li.reason) + '</div>' : '') + '</td><td><strong>' + esc(li.lineName) + '</strong></td>' +
-              '<td>' + esc(li.poNumber) + '<div class="small muted">' + esc(li.color) + ' · <strong>' + esc(li.size) + '</strong></div></td>' +
-              '<td><strong>' + Number(li.qty).toLocaleString('id-ID') + '</strong></td>' +
-              '<td class="small">' + (li.scannedUpc ? '<code>' + esc(li.scannedUpc) + '</code> <span class="badge ok">✓</span>' : '<span class="muted">Visual</span>') + '</td>' +
-              '<td class="small">' + esc(li.issuedBy) + (li.receivedBy ? ' → ' + esc(li.receivedBy) : '') + '</td></tr>';
-          }).join('') + '</tbody></table></div>' : '<p class="small muted">Belum ada pengeluaran label ke line produksi.</p>') +
+        subTabs +
+        tabBody +
         '</div>';
     }
 
@@ -5862,12 +6159,300 @@
         '<div class="card"><h2 style="margin:0 0 10px">Order Produksi Aktif (' + prods.length + ')</h2><div class="grid" style="gap:8px">' +
         prods.map(function (pr) {
           var sel = pr.id === state.prodSelected;
+          var mxMini = computeProdMatrix(pr);
           return '<button type="button" class="card" data-act="openProd" data-arg="' + esc(pr.id) + '" style="text-align:left;cursor:pointer;padding:10px 12px;border-color:' + (sel ? 'var(--primary)' : 'var(--border)') + ';background:' + (sel ? '#eff6ff' : '#fff') + '">' +
             '<div class="row between"><strong>' + esc(pr.id) + ' · Job ' + esc(pr.jobCode) + '</strong><span class="badge ' + (pr.status === 'Tutup / Ekspor' ? 'ok' : 'info') + '">' + esc(pr.status) + '</span></div>' +
             '<div class="small muted mt" style="margin-top:4px">' + esc(pr.buyer) + ' · <strong>' + esc(pr.style) + '</strong></div>' +
-            '<div class="small muted">' + (pr.approvedSrId ? '✓ Approved: ' + esc(pr.approvedSrId) : '⚠ Override') + '</div></button>';
+            '<div class="small muted">Jahit: <strong>' + mxMini.totals.sewPct + '%</strong> · Packing: <strong>' + mxMini.totals.packPct + '%</strong> (' + mxMini.totals.totalCartons + ' ktn)</div>' +
+            '<div class="small muted">' + (pr.etdDate ? 'ETD: ' + esc(pr.etdDate) + ' · ' : '') + (pr.approvedSrId ? '✓ ' + esc(pr.approvedSrId) : '⚠ Override') + '</div></button>';
         }).join('') + '</div></div>' + detailHtml + '</div>'
       : '<div class="card"><p class="muted">Belum ada order produksi massal yang diaktifkan. Pilih Job di atas setelah Sample Request mendapat status <strong>Approved by Buyer</strong> (atau gunakan Override Marketing/Admin).</p></div>');
+  }
+
+  function openProdTargetModal(prodId) {
+    var prod = (state.productionOrders || []).filter(function (p) { return p.id === prodId; })[0];
+    if (!prod) return;
+    if (!canAct('production', 'manage') && role() !== 'admin' && role() !== 'marketing') {
+      toast('Hanya Marketing atau Admin yang dapat mengatur Target Baju & Packing Ekspor.');
+      return;
+    }
+    var mx = computeProdMatrix(prod);
+    var rowsInit = mx.rows.length ? mx.rows.map(function (r) {
+      return { color: r.color, size: r.size, buyerPoQty: r.buyerPoQty, sewingTargetQty: r.sewingTargetQty, pcsPerCarton: r.pcsPerCarton };
+    }) : [{ color: 'ALL', size: 'M', buyerPoQty: 0, sewingTargetQty: 0, pcsPerCarton: prod.pcsPerCarton || 24 }];
+
+    function rowTrHtml(r) {
+      return '<tr class="tgt-row">' +
+        '<td><input type="text" class="tgt-col" value="' + esc(r.color) + '" placeholder="Warna" required></td>' +
+        '<td><input type="text" class="tgt-sz" value="' + esc(r.size) + '" placeholder="Ukuran" style="max-width:90px" required></td>' +
+        '<td><input type="number" class="tgt-po" min="0" value="' + Number(r.buyerPoQty || 0) + '" style="max-width:110px" required></td>' +
+        '<td><input type="number" class="tgt-sew" min="0" value="' + Number(r.sewingTargetQty || 0) + '" style="max-width:110px" required></td>' +
+        '<td><input type="number" class="tgt-ppc" min="1" value="' + Number(r.pcsPerCarton || prod.pcsPerCarton || 24) + '" style="max-width:85px" required></td>' +
+        '<td><button type="button" class="btn sm tgt-del" title="Hapus baris">✕</button></td></tr>';
+    }
+
+    modal('<h2>📋 Atur Target Baju &amp; Rencana Packing Ekspor (Marketing)</h2>' +
+      '<div class="notice small mb"><strong>' + esc(prod.id) + '</strong> · Job <strong>' + esc(prod.jobCode) + '</strong> · ' + esc(prod.buyer) + ' · Style <strong>' + esc(prod.style) + '</strong><br>Angka <strong>Order Ekspor (Buyer PO)</strong> menjadi target resmi Packing Ekspor, sedangkan <strong>Target Jahit</strong> (Order + Buffer) menjadi target Bagian Produksi.</div>' +
+      '<form id="prodTgtForm" class="grid">' +
+      '<div class="grid g3">' +
+        '<label class="field"><span>Nomor Buyer PO</span><input type="text" id="ptBuyerPo" value="' + esc(prod.buyerPo || '') + '" placeholder="mis. 4885179368"></label>' +
+        '<label class="field"><span>Tanggal ETD / Ex-Factory</span><input type="date" id="ptEtd" value="' + esc(prod.etdDate || '') + '"></label>' +
+        '<label class="field"><span>Destinasi / Market</span><input type="text" id="ptDest" value="' + esc(prod.destination || '') + '" placeholder="mis. Canada / USA"></label>' +
+      '</div>' +
+      '<div class="grid g4">' +
+        '<label class="field"><span>Toleransi Ekspor (±%)</span><input type="number" id="ptTol" min="0" max="25" step="0.5" value="' + Number(prod.tolerancePct !== undefined ? prod.tolerancePct : 3) + '"></label>' +
+        '<label class="field"><span>Buffer Jahit (+%)</span><input type="number" id="ptBuf" min="0" max="30" step="0.5" value="' + Number(prod.sewingBufferPct !== undefined ? prod.sewingBufferPct : 2) + '"></label>' +
+        '<label class="field"><span>Mode Packing</span><select id="ptMode"><option value="SOLID"' + (prod.packingMode !== 'ASSORTED' ? ' selected' : '') + '>SOLID (1 Warna/Ukuran per Ktn)</option><option value="ASSORTED"' + (prod.packingMode === 'ASSORTED' ? ' selected' : '') + '>ASSORTED (Campuran Rasio)</option></select></label>' +
+        '<label class="field"><span>Standar Isi/Karton (pcs)</span><input type="number" id="ptPpc" min="1" value="' + Number(prod.pcsPerCarton || 24) + '"></label>' +
+      '</div>' +
+      '<label class="field"><span>Catatan Instruksi Packing / Shipping Mark</span><input type="text" id="ptNote" value="' + esc(prod.planNote || '') + '" placeholder="mis. Polybag satuan, 24 pcs/karton solid, label karton 2 sisi"></label>' +
+      '<div class="row between" style="gap:8px;flex-wrap:wrap"><strong>Breakdown Target per Warna &amp; Ukuran</strong>' +
+        '<div class="row" style="gap:6px"><button type="button" class="btn sm" id="ptApplyBuf">↺ Hitung Target Jahit (+Buffer)</button><button type="button" class="btn sm" id="ptAddRow">+ Tambah Baris</button></div></div>' +
+      '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Warna</th><th>Ukuran</th><th>Order Ekspor (pcs)</th><th>Target Jahit (pcs)</th><th>Isi/Ktn</th><th></th></tr></thead><tbody id="ptBody">' +
+        rowsInit.map(rowTrHtml).join('') +
+      '</tbody></table></div>' +
+      '<div id="ptTotals" class="small muted"></div>' +
+      '<div class="row mt"><button class="btn primary" type="submit">✓ Simpan Target Baju &amp; Packing</button><button class="btn" type="button" data-act="closeModal">Batal</button></div>' +
+      '</form>', { wide: true });
+
+    var bodyEl = document.getElementById('ptBody');
+    var totEl = document.getElementById('ptTotals');
+    function recalcTotals() {
+      var sumPo = 0, sumSew = 0, estKtn = 0;
+      bodyEl.querySelectorAll('.tgt-row').forEach(function (tr) {
+        var b = Number(tr.querySelector('.tgt-po').value) || 0;
+        var s = Number(tr.querySelector('.tgt-sew').value) || 0;
+        var p = Math.max(1, Number(tr.querySelector('.tgt-ppc').value) || 24);
+        sumPo += b; sumSew += s;
+        if (b > 0) estKtn += Math.ceil(b / p);
+      });
+      totEl.innerHTML = 'Total Order Ekspor: <strong>' + sumPo.toLocaleString('id-ID') + ' pcs</strong> · Total Target Jahit: <strong>' + sumSew.toLocaleString('id-ID') + ' pcs</strong> · Estimasi: <strong>' + estKtn.toLocaleString('id-ID') + ' karton</strong>';
+    }
+    bodyEl.addEventListener('input', recalcTotals);
+    bodyEl.addEventListener('click', function (e) {
+      if (e.target.closest('.tgt-del')) {
+        var tr = e.target.closest('.tgt-row');
+        if (bodyEl.querySelectorAll('.tgt-row').length > 1) { tr.remove(); recalcTotals(); }
+      }
+    });
+    document.getElementById('ptAddRow').addEventListener('click', function () {
+      var tmp = document.createElement('tbody');
+      tmp.innerHTML = rowTrHtml({ color: '', size: '', buyerPoQty: 0, sewingTargetQty: 0, pcsPerCarton: Number(document.getElementById('ptPpc').value) || 24 });
+      bodyEl.appendChild(tmp.firstChild);
+      recalcTotals();
+    });
+    document.getElementById('ptApplyBuf').addEventListener('click', function () {
+      var buf = Number(document.getElementById('ptBuf').value) || 0;
+      var defPpc = Math.max(1, Number(document.getElementById('ptPpc').value) || 24);
+      bodyEl.querySelectorAll('.tgt-row').forEach(function (tr) {
+        var b = Number(tr.querySelector('.tgt-po').value) || 0;
+        tr.querySelector('.tgt-sew').value = Math.ceil(b * (1 + buf / 100));
+        if (!Number(tr.querySelector('.tgt-ppc').value)) tr.querySelector('.tgt-ppc').value = defPpc;
+      });
+      recalcTotals();
+      toast('Target jahit diperbarui dengan buffer +' + buf + '%');
+    });
+    recalcTotals();
+
+    document.getElementById('prodTgtForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var targets = [];
+      bodyEl.querySelectorAll('.tgt-row').forEach(function (tr) {
+        targets.push({
+          color: tr.querySelector('.tgt-col').value.trim(),
+          size: tr.querySelector('.tgt-sz').value.trim(),
+          buyerPoQty: Number(tr.querySelector('.tgt-po').value) || 0,
+          sewingTargetQty: Number(tr.querySelector('.tgt-sew').value) || 0,
+          pcsPerCarton: Number(tr.querySelector('.tgt-ppc').value) || 24
+        });
+      });
+      postAtomicJson('/api/production/targets', {
+        prodId: prod.id,
+        buyerPo: document.getElementById('ptBuyerPo').value.trim(),
+        etdDate: document.getElementById('ptEtd').value,
+        destination: document.getElementById('ptDest').value.trim(),
+        tolerancePct: Number(document.getElementById('ptTol').value) || 0,
+        sewingBufferPct: Number(document.getElementById('ptBuf').value) || 0,
+        packingMode: document.getElementById('ptMode').value,
+        pcsPerCarton: Number(document.getElementById('ptPpc').value) || 24,
+        planNote: document.getElementById('ptNote').value.trim(),
+        targets: targets,
+        byUser: state.user ? state.user.name : 'Marketing'
+      }, function () {
+        closeModal();
+        render();
+        toast('Target Baju & Rencana Packing Ekspor berhasil disimpan!');
+      });
+    });
+  }
+
+  function openProdOutputModal(prodId) {
+    var prod = (state.productionOrders || []).filter(function (p) { return p.id === prodId; })[0];
+    if (!prod) return;
+    var mx = computeProdMatrix(prod);
+    if (!mx.rows.length) {
+      toast('Belum ada daftar warna/ukuran. Minta Marketing mengatur Target Baju terlebih dahulu.');
+      return;
+    }
+    modal('<h2>🧵 Catat Output Harian Produksi (Cutting / Jahit / Finishing)</h2>' +
+      '<div class="notice small mb"><strong>' + esc(prod.id) + '</strong> · Job <strong>' + esc(prod.jobCode) + '</strong> · ' + esc(prod.buyer) + ' · Style <strong>' + esc(prod.style) + '</strong></div>' +
+      '<form id="prodOutForm" class="grid">' +
+      '<div class="grid g3">' +
+        '<label class="field"><span>Tanggal Kerja</span><input type="date" id="poDate" value="' + today() + '" required></label>' +
+        '<label class="field"><span>Tahap Produksi</span><select id="poStage" required>' +
+          '<option value="SEWING">SEWING — Hasil Jahit</option>' +
+          '<option value="CUTTING">CUTTING — Potong Kain</option>' +
+          '<option value="FINISHING">FINISHING — Setrika / Trim</option>' +
+        '</select></label>' +
+        '<label class="field"><span>Line / Meja</span><input type="text" id="poLine" value="Line 1" placeholder="mis. Line 1, Line 2" required></label>' +
+      '</div>' +
+      '<label class="field"><span>Warna &amp; Ukuran (SKU)</span><select id="poSku" required>' +
+        mx.rows.map(function (r, idx) {
+          return '<option value="' + idx + '">' + esc(r.color) + ' · ' + esc(r.size) + ' (Sudah jahit: ' + r.sewGood + '/' + r.sewingTargetQty + ' · Sisa: ' + r.sewRemain + ' pcs)</option>';
+        }).join('') +
+      '</select></label>' +
+      '<div class="grid g2">' +
+        '<label class="field"><span>Jumlah OK / Bagus (pcs)</span><input type="number" id="poGood" min="0" value="50" required></label>' +
+        '<label class="field"><span>Jumlah Reject / Perbaikan (pcs)</span><input type="number" id="poRej" min="0" value="0" required></label>' +
+      '</div>' +
+      '<label class="field"><span>Catatan (opsional)</span><input type="text" id="poNote" placeholder="mis. Shift pagi selesai, 2 pcs perlu perbaikan jahitan bahu"></label>' +
+      '<div class="row mt"><button class="btn primary" type="submit">✓ Simpan Output Produksi</button><button class="btn" type="button" data-act="closeModal">Batal</button></div>' +
+      '</form>', { wide: true });
+
+    document.getElementById('prodOutForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var sku = mx.rows[Number(document.getElementById('poSku').value) || 0];
+      if (!sku) return;
+      postAtomicJson('/api/production/output', {
+        prodId: prod.id,
+        workDate: document.getElementById('poDate').value || today(),
+        stage: document.getElementById('poStage').value,
+        lineName: document.getElementById('poLine').value.trim() || 'Line 1',
+        color: sku.color,
+        size: sku.size,
+        qtyGood: Number(document.getElementById('poGood').value) || 0,
+        qtyReject: Number(document.getElementById('poRej').value) || 0,
+        note: document.getElementById('poNote').value.trim(),
+        byUser: state.user ? state.user.name : 'Produksi'
+      }, function () {
+        closeModal();
+        render();
+        toast('Output produksi berhasil dicatat!');
+      });
+    });
+  }
+
+  function openExportCartonModal(prodId) {
+    var prod = (state.productionOrders || []).filter(function (p) { return p.id === prodId; })[0];
+    if (!prod) return;
+    var mx = computeProdMatrix(prod);
+    if (!mx.rows.length) {
+      toast('Belum ada daftar warna/ukuran. Minta Marketing mengatur Target Baju terlebih dahulu.');
+      return;
+    }
+    var nextNo = mx.totals.totalCartons + 1;
+    var defaultCtnNo = 'CTN-' + String(nextNo).padStart(3, '0');
+    var skuOpts = mx.rows.map(function (r, idx) {
+      return '<option value="' + idx + '">' + esc(r.color) + ' · ' + esc(r.size) + ' (Sisa packing: ' + r.packRemain + ' pcs · std ' + r.pcsPerCarton + '/ktn)</option>';
+    }).join('');
+
+    function ctnItemRow(selIdx, qpc) {
+      return '<div class="ctn-item-row row" style="gap:8px;align-items:center;margin-bottom:6px">' +
+        '<select class="ctn-sku" style="flex:1">' + skuOpts + '</select>' +
+        '<input type="number" class="ctn-qpc" min="1" value="' + Number(qpc || mx.rows[selIdx || 0].pcsPerCarton || prod.pcsPerCarton || 24) + '" style="width:110px" placeholder="Qty/ktn" required>' +
+        '<button type="button" class="btn sm ctn-del" title="Hapus SKU">✕</button></div>';
+    }
+
+    modal('<h2>📦 Catat Packing Karton Ekspor</h2>' +
+      '<div class="notice small mb"><strong>' + esc(prod.id) + '</strong> · Job <strong>' + esc(prod.jobCode) + '</strong> · ' + esc(prod.buyer) + ' · Style <strong>' + esc(prod.style) + '</strong><br>Bisa mencatat 1 karton atau sekaligus beberapa karton identik (mis. <code>CTN-001 s/d CTN-010</code>, Jumlah Karton = <code>10</code>).</div>' +
+      '<form id="expCtnForm" class="grid">' +
+      '<div class="grid g3">' +
+        '<label class="field"><span>Nomor / Rentang Karton</span><input type="text" id="ecNo" value="' + esc(defaultCtnNo) + '" placeholder="mis. CTN-001 atau CTN-001..010" required></label>' +
+        '<label class="field"><span>Jumlah Karton Identik</span><input type="number" id="ecCnt" min="1" value="1" required></label>' +
+        '<label class="field"><span>Tipe Packing</span><select id="ecType">' +
+          '<option value="SOLID"' + (prod.packingMode !== 'ASSORTED' ? ' selected' : '') + '>SOLID (1 Warna &amp; Ukuran)</option>' +
+          '<option value="ASSORTED"' + (prod.packingMode === 'ASSORTED' ? ' selected' : '') + '>ASSORTED (Campuran Rasio)</option>' +
+        '</select></label>' +
+      '</div>' +
+      '<div class="field">' +
+        '<div class="row between mb" style="gap:6px"><span>Isi per 1 Karton (Warna · Ukuran · Qty/Karton)</span><button type="button" class="btn sm" id="ecAddItem">+ Tambah SKU dalam Karton</button></div>' +
+        '<div id="ecItemsBox">' + ctnItemRow(0) + '</div>' +
+        '<div id="ecPreview" class="small muted mt"></div>' +
+      '</div>' +
+      '<div class="grid g3">' +
+        '<label class="field"><span>Berat Bersih / NW per Ktn (kg)</span><input type="number" id="ecNw" min="0" step="0.1" value="0"></label>' +
+        '<label class="field"><span>Berat Kotor / GW per Ktn (kg)</span><input type="number" id="ecGw" min="0" step="0.1" value="0"></label>' +
+        '<label class="field"><span>Catatan (opsional)</span><input type="text" id="ecNote" placeholder="mis. Sudah pasang carton sticker WMG"></label>' +
+      '</div>' +
+      '<div class="row mt"><button class="btn primary" type="submit">✓ Simpan Karton Packing Ekspor</button><button class="btn" type="button" data-act="closeModal">Batal</button></div>' +
+      '</form>', { wide: true });
+
+    var boxEl = document.getElementById('ecItemsBox');
+    var prevEl = document.getElementById('ecPreview');
+    var cntEl = document.getElementById('ecCnt');
+    function updatePreview() {
+      var cnt = Math.max(1, Number(cntEl.value) || 1);
+      var perCtn = 0;
+      boxEl.querySelectorAll('.ctn-item-row').forEach(function (r) {
+        perCtn += Number(r.querySelector('.ctn-qpc').value) || 0;
+      });
+      prevEl.innerHTML = 'Ringkasan: <strong>' + cnt + ' karton</strong> × <strong>' + perCtn + ' pcs/karton</strong> = <strong>' + (cnt * perCtn).toLocaleString('id-ID') + ' pcs</strong> total masuk Packing Ekspor.';
+    }
+    cntEl.addEventListener('input', updatePreview);
+    boxEl.addEventListener('input', updatePreview);
+    boxEl.addEventListener('change', function (e) {
+      if (e.target.classList.contains('ctn-sku')) {
+        var rowEl = e.target.closest('.ctn-item-row');
+        var sku = mx.rows[Number(e.target.value) || 0];
+        if (sku && document.getElementById('ecType').value === 'SOLID') {
+          rowEl.querySelector('.ctn-qpc').value = sku.pcsPerCarton || prod.pcsPerCarton || 24;
+        }
+        updatePreview();
+      }
+    });
+    boxEl.addEventListener('click', function (e) {
+      if (e.target.closest('.ctn-del')) {
+        if (boxEl.querySelectorAll('.ctn-item-row').length > 1) {
+          e.target.closest('.ctn-item-row').remove();
+          updatePreview();
+        }
+      }
+    });
+    document.getElementById('ecAddItem').addEventListener('click', function () {
+      document.getElementById('ecType').value = 'ASSORTED';
+      var tmp = document.createElement('div');
+      tmp.innerHTML = ctnItemRow(0, 4);
+      boxEl.appendChild(tmp.firstChild);
+      updatePreview();
+    });
+    updatePreview();
+
+    document.getElementById('expCtnForm').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var items = [];
+      boxEl.querySelectorAll('.ctn-item-row').forEach(function (r) {
+        var sku = mx.rows[Number(r.querySelector('.ctn-sku').value) || 0];
+        var qpc = Number(r.querySelector('.ctn-qpc').value) || 0;
+        if (sku && qpc > 0) items.push({ color: sku.color, size: sku.size, qtyPerCarton: qpc });
+      });
+      if (!items.length) { toast('Isi minimal 1 SKU dengan Qty/Karton > 0.'); return; }
+      postAtomicJson('/api/production/carton', {
+        prodId: prod.id,
+        cartonNo: document.getElementById('ecNo').value.trim(),
+        cartonCount: Math.max(1, Number(cntEl.value) || 1),
+        packingType: document.getElementById('ecType').value,
+        items: items,
+        netWeight: Number(document.getElementById('ecNw').value) || 0,
+        grossWeight: Number(document.getElementById('ecGw').value) || 0,
+        note: document.getElementById('ecNote').value.trim(),
+        byUser: state.user ? state.user.name : 'Produksi'
+      }, function (res) {
+        closeModal();
+        state.prodDetailTab = 'packing';
+        render();
+        toast('Packing karton ekspor (' + (res.totalPcs || 0) + ' pcs) berhasil dicatat!');
+      });
+    });
   }
 
   function openStartProdOverrideModal(jobCode) {
@@ -6546,6 +7131,31 @@
       });
     },
     openStartProdOverride: function (jc) { openStartProdOverrideModal(jc); },
+    prodDetailTab: function (t) { state.prodDetailTab = t || 'plan'; render(); },
+    openProdTargetModal: function (id) { openProdTargetModal(id); },
+    openProdOutputModal: function (id) { openProdOutputModal(id); },
+    delProdOutput: function (id) {
+      if (!confirm('Hapus catatan output produksi ini?')) return;
+      postAtomicJson('/api/production/output/delete', { outputId: id, byUser: state.user ? state.user.name : 'Produksi' }, function () {
+        render();
+        toast('Catatan output produksi dihapus.');
+      });
+    },
+    openExportCartonModal: function (id) { openExportCartonModal(id); },
+    setCartonStatus: function (arg) {
+      var parts = String(arg || '').split('|');
+      postAtomicJson('/api/production/carton/status', { cartonId: parts[0], status: parts[1], byUser: state.user ? state.user.name : 'QC' }, function () {
+        render();
+        toast('Status karton diperbarui menjadi ' + parts[1]);
+      });
+    },
+    delExportCarton: function (id) {
+      if (!confirm('Hapus catatan karton packing ekspor ini?')) return;
+      postAtomicJson('/api/production/carton/delete', { cartonId: id, byUser: state.user ? state.user.name : 'Produksi' }, function () {
+        render();
+        toast('Catatan karton ekspor dihapus.');
+      });
+    },
     openIssueModal: function (arg) {
       var parts = String(arg || '').split('|');
       openIssueLabelModal(parts[0], parts[1] || 'BULK_ISSUE');
@@ -6602,6 +7212,7 @@
       });
     },
     exportProdSummaryCsv: exportProdSummaryCsv,
+    exportCartonsCsv: exportCartonsCsv,
     exportIssuanceCsv: exportIssuanceCsv,
     exportProdQcCsv: exportProdQcCsv,
     rcvDecide: function (a) { var p = a.split('|'); receiptDecide(p[0], p[1]); },

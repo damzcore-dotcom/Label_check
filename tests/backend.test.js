@@ -422,3 +422,113 @@ test('Pilar A, B, C: Penggantian Label Sample (wajib foto), Multi-User Sample/Gu
     });
   });
 });
+
+test('Target Jahit & Packing Ekspor (UI-10): Auto-seed target, update Marketing, output harian Produksi, & karton ekspor', (t) => {
+  const store = makeTempDb(t);
+  store.syncFromClient({
+    jobs: [{ jobCode: '2615-EXP', buyer: 'Joe Fresh', style: 'S7EXP', season: 'Q2 2027', buyerPos: ['PO-EXP-01'], bomRequired: [] }],
+    pos: [{
+      poNumber: '1K-EXP-1',
+      vpoNumber: '1K-EXP-1',
+      buyerPo: 'PO-EXP-01',
+      jobCode: '2615-EXP',
+      buyer: 'Joe Fresh',
+      supplier: 'r-pac',
+      style: 'S7EXP',
+      color: 'BLACK',
+      labelType: 'Price Ticket RFID (JF_PRT)',
+      market: 'Canada',
+      activeRevision: 'R1',
+      items: [
+        { size: 'S', color: 'BLACK', upc: '888582618659', qty: 510, garmentQty: 500 },
+        { size: 'M', color: 'BLACK', upc: '888582618666', qty: 1020, garmentQty: 1000 }
+      ],
+      revisions: [{ rev: 'R1', date: '2026-12-01', status: 'Aktif', by: 'Admin' }]
+    }]
+  });
+
+  // 1. Start production order -> otomatis seed production_targets dari garmentQty (500 & 1000)
+  const started = store.startProductionOrder({
+    jobCode: '2615-EXP',
+    overrideNote: 'Approved via email buyer',
+    byUser: 'Tiya (Marketing)',
+    byRole: 'marketing'
+  });
+  assert.equal(started.ok, true);
+  const seededTargets = started.state.productionTargets.filter((x) => x.prodId === started.id);
+  assert.equal(seededTargets.length, 2);
+  assert.equal(seededTargets.find((x) => x.size === 'S').buyerPoQty, 500);
+  assert.equal(seededTargets.find((x) => x.size === 'M').buyerPoQty, 1000);
+
+  // 2. Marketing mengatur ulang target ekspor resmi, ETD, toleransi, dan target jahit
+  const savedTgt = store.saveProductionTargets({
+    prodId: started.id,
+    buyerPo: 'PO-EXP-01 / REV-A',
+    etdDate: '2027-02-15',
+    destination: 'Toronto, Canada',
+    tolerancePct: 3,
+    sewingBufferPct: 2,
+    packingMode: 'SOLID',
+    pcsPerCarton: 25,
+    planNote: '25 pcs/karton solid',
+    targets: [
+      { color: 'BLACK', size: 'S', buyerPoQty: 500, sewingTargetQty: 515, pcsPerCarton: 25 },
+      { color: 'BLACK', size: 'M', buyerPoQty: 1000, sewingTargetQty: 1020, pcsPerCarton: 25 }
+    ],
+    byUser: 'Tiya (Marketing)'
+  });
+  assert.equal(savedTgt.ok, true);
+  assert.equal(savedTgt.totalBuyerQty, 1500);
+  assert.equal(savedTgt.totalSewQty, 1535);
+  const prodObj = savedTgt.state.productionOrders.find((p) => p.id === started.id);
+  assert.equal(prodObj.etdDate, '2027-02-15');
+  assert.equal(prodObj.pcsPerCarton, 25);
+
+  // 3. Bagian Produksi mencatat output Cutting & Sewing
+  const outCut = store.recordProductionOutput({
+    prodId: started.id, workDate: '2026-12-03', lineName: 'Cutting A', stage: 'CUTTING',
+    color: 'BLACK', size: 'S', qtyGood: 515, qtyReject: 0, byUser: 'Bagian Produksi'
+  });
+  assert.equal(outCut.ok, true);
+  const outSew = store.recordProductionOutput({
+    prodId: started.id, workDate: '2026-12-03', lineName: 'Line 1', stage: 'SEWING',
+    color: 'BLACK', size: 'S', qtyGood: 300, qtyReject: 5, note: 'Shift 1', byUser: 'Bagian Produksi'
+  });
+  assert.equal(outSew.ok, true);
+  assert.equal(outSew.state.productionOutputs.filter((o) => o.prodId === started.id).length, 2);
+
+  // 4. Catat Packing Karton Ekspor (batch 10 karton x 25 pcs = 250 pcs) + Assorted carton
+  const ctn1 = store.recordExportCarton({
+    prodId: started.id, cartonNo: 'CTN-001..010', cartonCount: 10, packingType: 'SOLID',
+    items: [{ color: 'BLACK', size: 'S', qtyPerCarton: 25 }],
+    netWeight: 5.5, grossWeight: 6.2, byUser: 'Bagian Produksi'
+  });
+  assert.equal(ctn1.ok, true);
+  assert.equal(ctn1.totalPcs, 250);
+
+  const ctn2 = store.recordExportCarton({
+    prodId: started.id, cartonNo: 'CTN-011', cartonCount: 1, packingType: 'ASSORTED',
+    items: [
+      { color: 'BLACK', size: 'S', qtyPerCarton: 10 },
+      { color: 'BLACK', size: 'M', qtyPerCarton: 15 }
+    ],
+    netWeight: 5.4, grossWeight: 6.1, byUser: 'Bagian Produksi'
+  });
+  assert.equal(ctn2.ok, true);
+  assert.equal(ctn2.totalPcs, 25);
+
+  // 5. QC verifikasi karton -> QC Lulus, lalu Marketing -> Siap Ekspor
+  const verQc = store.updateExportCartonStatus({ cartonId: ctn1.id, status: 'QC Lulus', byUser: 'Petugas QC' });
+  assert.equal(verQc.ok, true);
+  assert.equal(verQc.state.exportCartons.find((c) => c.id === ctn1.id).status, 'QC Lulus');
+
+  const verExp = store.updateExportCartonStatus({ cartonId: ctn1.id, status: 'Siap Ekspor', byUser: 'Tiya (Marketing)' });
+  assert.equal(verExp.ok, true);
+  assert.equal(verExp.state.exportCartons.find((c) => c.id === ctn1.id).status, 'Siap Ekspor');
+
+  // 6. Hapus output & karton yang salah input
+  assert.equal(store.deleteProductionOutput({ outputId: outCut.id, byUser: 'Bagian Produksi' }).ok, true);
+  const afterDelCtn = store.deleteExportCarton({ cartonId: ctn2.id, byUser: 'Bagian Produksi' });
+  assert.equal(afterDelCtn.ok, true);
+  assert.equal(afterDelCtn.state.exportCartons.filter((c) => c.prodId === started.id).length, 1);
+});

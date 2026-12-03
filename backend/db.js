@@ -379,6 +379,55 @@ function createDbInstance(customDbPath, opts) {
       operator_name TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS production_targets (
+      id TEXT PRIMARY KEY,
+      prod_id TEXT NOT NULL,
+      job_code TEXT NOT NULL,
+      color TEXT NOT NULL,
+      size TEXT NOT NULL,
+      buyer_po_qty INTEGER NOT NULL DEFAULT 0,
+      sewing_target_qty INTEGER NOT NULL DEFAULT 0,
+      pcs_per_carton INTEGER NOT NULL DEFAULT 24,
+      updated_by TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(prod_id, color, size)
+    );
+
+    CREATE TABLE IF NOT EXISTS production_outputs (
+      id TEXT PRIMARY KEY,
+      prod_id TEXT NOT NULL,
+      job_code TEXT NOT NULL,
+      work_date TEXT NOT NULL,
+      line_name TEXT NOT NULL,
+      stage TEXT NOT NULL DEFAULT 'SEWING',
+      color TEXT NOT NULL,
+      size TEXT NOT NULL,
+      qty_good INTEGER NOT NULL DEFAULT 0,
+      qty_reject INTEGER NOT NULL DEFAULT 0,
+      note TEXT,
+      recorded_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS export_cartons (
+      id TEXT PRIMARY KEY,
+      prod_id TEXT NOT NULL,
+      job_code TEXT NOT NULL,
+      carton_no TEXT NOT NULL,
+      carton_count INTEGER NOT NULL DEFAULT 1,
+      packing_type TEXT NOT NULL DEFAULT 'SOLID',
+      items_json TEXT NOT NULL DEFAULT '[]',
+      total_pcs INTEGER NOT NULL DEFAULT 0,
+      gross_weight REAL NOT NULL DEFAULT 0,
+      net_weight REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Dipacking',
+      packed_by TEXT NOT NULL,
+      verified_by TEXT DEFAULT '',
+      verified_at TEXT DEFAULT '',
+      note TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    );
   `);
 
   function ensureColumn(table, col, colDef) {
@@ -403,6 +452,14 @@ function createDbInstance(customDbPath, opts) {
   ensureColumn('sample_requests', 'shipment_json', 'TEXT');
   ensureColumn('sample_requests', 'meta_json', 'TEXT');
   ensureColumn('sample_requests', 'version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('production_orders', 'buyer_po', "TEXT DEFAULT ''");
+  ensureColumn('production_orders', 'etd_date', "TEXT DEFAULT ''");
+  ensureColumn('production_orders', 'destination', "TEXT DEFAULT ''");
+  ensureColumn('production_orders', 'tolerance_pct', 'REAL NOT NULL DEFAULT 3');
+  ensureColumn('production_orders', 'sewing_buffer_pct', 'REAL NOT NULL DEFAULT 2');
+  ensureColumn('production_orders', 'packing_mode', "TEXT NOT NULL DEFAULT 'SOLID'");
+  ensureColumn('production_orders', 'pcs_per_carton', 'INTEGER NOT NULL DEFAULT 24');
+  ensureColumn('production_orders', 'plan_note', "TEXT DEFAULT ''");
 
   function defaultClaimDays(supplier) {
     const s = String(supplier || '').toLowerCase();
@@ -523,6 +580,9 @@ function createDbInstance(customDbPath, opts) {
       DELETE FROM sr_replacements;
       DELETE FROM warehouse_scan_events;
       DELETE FROM production_orders;
+      DELETE FROM production_targets;
+      DELETE FROM production_outputs;
+      DELETE FROM export_cartons;
       DELETE FROM label_issuances;
       DELETE FROM qc_scan_events;
       DELETE FROM receipts;
@@ -808,9 +868,74 @@ function createDbInstance(customDbPath, opts) {
         overrideNote: po.override_note || '',
         status: po.status,
         targetQty: po.target_qty || 0,
+        buyerPo: po.buyer_po || '',
+        etdDate: po.etd_date || '',
+        destination: po.destination || '',
+        tolerancePct: po.tolerance_pct !== undefined && po.tolerance_pct !== null ? Number(po.tolerance_pct) : 3,
+        sewingBufferPct: po.sewing_buffer_pct !== undefined && po.sewing_buffer_pct !== null ? Number(po.sewing_buffer_pct) : 2,
+        packingMode: po.packing_mode || 'SOLID',
+        pcsPerCarton: Number(po.pcs_per_carton) || 24,
+        planNote: po.plan_note || '',
         startedBy: po.started_by,
         startedAt: po.started_at,
         version: Number(po.version) || 1
+      }));
+
+    const productionTargets = db
+      .prepare('SELECT * FROM production_targets ORDER BY rowid ASC')
+      .all()
+      .map((t) => ({
+        id: t.id,
+        prodId: t.prod_id,
+        jobCode: t.job_code,
+        color: t.color,
+        size: t.size,
+        buyerPoQty: Number(t.buyer_po_qty) || 0,
+        sewingTargetQty: Number(t.sewing_target_qty) || 0,
+        pcsPerCarton: Number(t.pcs_per_carton) || 24,
+        updatedBy: t.updated_by || '',
+        updatedAt: t.updated_at || ''
+      }));
+
+    const productionOutputs = db
+      .prepare('SELECT * FROM production_outputs ORDER BY rowid DESC LIMIT 1000')
+      .all()
+      .map((o) => ({
+        id: o.id,
+        prodId: o.prod_id,
+        jobCode: o.job_code,
+        workDate: o.work_date,
+        lineName: o.line_name,
+        stage: o.stage || 'SEWING',
+        color: o.color,
+        size: o.size,
+        qtyGood: Number(o.qty_good) || 0,
+        qtyReject: Number(o.qty_reject) || 0,
+        note: o.note || '',
+        recordedBy: o.recorded_by || '',
+        createdAt: o.created_at
+      }));
+
+    const exportCartons = db
+      .prepare('SELECT * FROM export_cartons ORDER BY rowid DESC LIMIT 1000')
+      .all()
+      .map((c) => ({
+        id: c.id,
+        prodId: c.prod_id,
+        jobCode: c.job_code,
+        cartonNo: c.carton_no,
+        cartonCount: Number(c.carton_count) || 1,
+        packingType: c.packing_type || 'SOLID',
+        items: JSON.parse(c.items_json || '[]'),
+        totalPcs: Number(c.total_pcs) || 0,
+        grossWeight: Number(c.gross_weight) || 0,
+        netWeight: Number(c.net_weight) || 0,
+        status: c.status || 'Dipacking',
+        packedBy: c.packed_by || '',
+        verifiedBy: c.verified_by || '',
+        verifiedAt: c.verified_at || '',
+        note: c.note || '',
+        createdAt: c.created_at
       }));
 
     const labelIssuances = db
@@ -917,6 +1042,9 @@ function createDbInstance(customDbPath, opts) {
       srReplacements: srReplacements,
       warehouseScans: warehouseScans,
       productionOrders: productionOrders,
+      productionTargets: productionTargets,
+      productionOutputs: productionOutputs,
+      exportCartons: exportCartons,
       labelIssuances: labelIssuances,
       qcScans: qcScans,
       receipts: receipts,
@@ -2182,18 +2310,36 @@ function createDbInstance(customDbPath, opts) {
     }
 
     let targetQty = 0;
-    const primaryVpo = jobPos.find((p) => /^1K/i.test(p.vpoNumber || p.poNumber)) || jobPos[0];
+    const primaryVpo = jobPos.find((p) => /^1K/i.test(p.vpoNumber || p.poNumber))
+      || jobPos.find((p) => /^1A|^2A/i.test(p.vpoNumber || p.poNumber))
+      || jobPos[0];
+    const seedTargetsMap = {};
     if (primaryVpo && Array.isArray(primaryVpo.items)) {
-      targetQty = primaryVpo.items.reduce((a, i) => a + (Number(i.qty) || 0), 0);
+      primaryVpo.items.forEach((it) => {
+        const col = String(it.color || primaryVpo.color || '-').trim();
+        const sz = String(it.size || 'ALL').trim();
+        const gQty = Number(it.garmentQty) || Number(it.qty) || 0;
+        if (gQty <= 0) return;
+        const key = col.toUpperCase() + '||' + sz.toUpperCase();
+        if (!seedTargetsMap[key]) seedTargetsMap[key] = { color: col, size: sz, buyerPoQty: 0 };
+        seedTargetsMap[key].buyerPoQty += gQty;
+      });
     }
+    const seedTargets = Object.keys(seedTargetsMap).map((k) => seedTargetsMap[k]);
+    targetQty = seedTargets.reduce((a, t) => a + t.buyerPoQty, 0);
+    const buyerPoRefs = [];
+    jobPos.forEach((p) => {
+      if (p.buyerPo && !buyerPoRefs.includes(p.buyerPo)) buyerPoRefs.push(p.buyerPo);
+    });
+    const destMarket = (primaryVpo && primaryVpo.market) || (jobPos[0] && jobPos[0].market) || '';
 
     const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM production_orders').get();
     const prodId = 'PRD-' + new Date().getFullYear() + '-' + String((countRow ? countRow.cnt : 0) + 1).padStart(4, '0');
 
     db.prepare(`
       INSERT INTO production_orders
-      (id, job_code, buyer, style, approved_sr_id, override_note, status, target_qty, started_by, started_at, version)
-      VALUES (?, ?, ?, ?, ?, ?, 'Berjalan', ?, ?, ?, 1)
+      (id, job_code, buyer, style, approved_sr_id, override_note, status, target_qty, buyer_po, etd_date, destination, tolerance_pct, sewing_buffer_pct, packing_mode, pcs_per_carton, plan_note, started_by, started_at, version)
+      VALUES (?, ?, ?, ?, ?, ?, 'Berjalan', ?, ?, '', ?, 3, 2, 'SOLID', 24, '', ?, ?, 1)
     `).run(
       prodId,
       cleanJob,
@@ -2202,9 +2348,32 @@ function createDbInstance(customDbPath, opts) {
       chosenSr ? chosenSr.id : '',
       chosenSr ? '' : note,
       targetQty,
+      buyerPoRefs.join(', '),
+      destMarket,
       byUser || 'Marketing',
       nowStr()
     );
+
+    const insTarget = db.prepare(`
+      INSERT OR REPLACE INTO production_targets
+      (id, prod_id, job_code, color, size, buyer_po_qty, sewing_target_qty, pcs_per_carton, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    seedTargets.forEach((t, idx) => {
+      const sewTarget = Math.ceil(t.buyerPoQty * 1.02);
+      insTarget.run(
+        'TGT-' + prodId + '-' + String(idx + 1).padStart(3, '0'),
+        prodId,
+        cleanJob,
+        t.color,
+        t.size,
+        t.buyerPoQty,
+        sewTarget,
+        24,
+        byUser || 'Marketing',
+        nowStr()
+      );
+    });
 
     logAudit(
       byUser || 'Marketing',
@@ -2227,6 +2396,220 @@ function createDbInstance(customDbPath, opts) {
     db.prepare('UPDATE production_orders SET status = ?, version = version + 1 WHERE id = ?').run(st, id);
     logAudit(byUser || 'Admin', 'Mengubah status produksi menjadi ' + st, id + ' / Job ' + row.job_code);
     notifyChange('production', { prodId: id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function saveProductionTargets({ prodId, buyerPo, etdDate, destination, tolerancePct, sewingBufferPct, packingMode, pcsPerCarton, planNote, targets, byUser }) {
+    const cleanProd = String(prodId || '').trim();
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    if (!Array.isArray(targets) || !targets.length) {
+      return { ok: false, error: 'Minimal 1 baris target warna & ukuran wajib diisi.' };
+    }
+
+    const cleanMode = packingMode === 'ASSORTED' ? 'ASSORTED' : 'SOLID';
+    const defPpc = Math.max(1, Number(pcsPerCarton) || 24);
+    const cleanTol = Math.max(0, Math.min(25, Number(tolerancePct) || 0));
+    const cleanBuf = Math.max(0, Math.min(30, Number(sewingBufferPct) || 0));
+
+    const merged = {};
+    targets.forEach((t) => {
+      if (!t) return;
+      const col = String(t.color || '').trim();
+      const sz = String(t.size || '').trim();
+      if (!col || !sz) return;
+      const bQty = Math.max(0, Math.round(Number(t.buyerPoQty) || 0));
+      const sQty = Math.max(bQty, Math.round(Number(t.sewingTargetQty) || Math.ceil(bQty * (1 + cleanBuf / 100))));
+      const ppc = Math.max(1, Math.round(Number(t.pcsPerCarton) || defPpc));
+      if (bQty === 0 && sQty === 0) return;
+      const key = col.toUpperCase() + '||' + sz.toUpperCase();
+      merged[key] = { color: col, size: sz, buyerPoQty: bQty, sewingTargetQty: sQty, pcsPerCarton: ppc };
+    });
+    const list = Object.keys(merged).map((k) => merged[k]);
+    if (!list.length) {
+      return { ok: false, error: 'Isi minimal satu jumlah Order Buyer atau Target Jahit > 0.' };
+    }
+
+    const totalBuyerQty = list.reduce((a, x) => a + x.buyerPoQty, 0);
+    const totalSewQty = list.reduce((a, x) => a + x.sewingTargetQty, 0);
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(`
+        UPDATE production_orders
+        SET target_qty = ?, buyer_po = ?, etd_date = ?, destination = ?, tolerance_pct = ?, sewing_buffer_pct = ?, packing_mode = ?, pcs_per_carton = ?, plan_note = ?, version = version + 1
+        WHERE id = ?
+      `).run(
+        totalBuyerQty,
+        String(buyerPo || '').trim(),
+        String(etdDate || '').trim(),
+        String(destination || '').trim(),
+        cleanTol,
+        cleanBuf,
+        cleanMode,
+        defPpc,
+        String(planNote || '').trim(),
+        cleanProd
+      );
+      db.prepare('DELETE FROM production_targets WHERE prod_id = ?').run(cleanProd);
+      const ins = db.prepare(`
+        INSERT INTO production_targets
+        (id, prod_id, job_code, color, size, buyer_po_qty, sewing_target_qty, pcs_per_carton, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const ts = nowStr();
+      list.forEach((t, i) => {
+        ins.run(
+          'TGT-' + cleanProd + '-' + String(i + 1).padStart(3, '0'),
+          cleanProd,
+          prod.job_code,
+          t.color,
+          t.size,
+          t.buyerPoQty,
+          t.sewingTargetQty,
+          t.pcsPerCarton,
+          byUser || 'Marketing',
+          ts
+        );
+      });
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+
+    logAudit(
+      byUser || 'Marketing',
+      'Menyimpan Target Baju & Packing Ekspor (Order: ' + totalBuyerQty + ' pcs, Target Jahit: ' + totalSewQty + ' pcs, ' + list.length + ' SKU)',
+      cleanProd + ' / Job ' + prod.job_code
+    );
+    notifyChange('production_targets', { prodId: cleanProd, jobCode: prod.job_code });
+    return { ok: true, totalBuyerQty: totalBuyerQty, totalSewQty: totalSewQty, state: getStateSnapshot() };
+  }
+
+  function recordProductionOutput({ prodId, workDate, lineName, stage, color, size, qtyGood, qtyReject, note, byUser }) {
+    const cleanProd = String(prodId || '').trim();
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const cleanStage = ['CUTTING', 'SEWING', 'FINISHING'].includes(stage) ? stage : 'SEWING';
+    const cleanLine = String(lineName || 'Line 1').trim();
+    const cleanColor = String(color || '').trim();
+    const cleanSize = String(size || '').trim();
+    const nGood = Math.max(0, Math.round(Number(qtyGood) || 0));
+    const nRej = Math.max(0, Math.round(Number(qtyReject) || 0));
+    if (!cleanColor || !cleanSize) return { ok: false, error: 'Warna dan Ukuran wajib dipilih.' };
+    if (nGood <= 0 && nRej <= 0) return { ok: false, error: 'Jumlah output OK atau Reject harus lebih dari 0.' };
+
+    const id = 'OUT-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+    db.prepare(`
+      INSERT INTO production_outputs
+      (id, prod_id, job_code, work_date, line_name, stage, color, size, qty_good, qty_reject, note, recorded_by, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      cleanProd,
+      prod.job_code,
+      String(workDate || todayStr()).trim(),
+      cleanLine,
+      cleanStage,
+      cleanColor,
+      cleanSize,
+      nGood,
+      nRej,
+      String(note || '').trim(),
+      byUser || 'Produksi',
+      nowStr()
+    );
+
+    logAudit(
+      byUser || 'Produksi',
+      'Catat output ' + cleanStage + ' ' + cleanLine + ' (' + cleanColor + '/' + cleanSize + '): OK ' + nGood + ' pcs' + (nRej ? ', Reject ' + nRej + ' pcs' : ''),
+      cleanProd + ' / Job ' + prod.job_code
+    );
+    notifyChange('production_output', { prodId: cleanProd, jobCode: prod.job_code });
+    return { ok: true, id: id, state: getStateSnapshot() };
+  }
+
+  function deleteProductionOutput({ outputId, byUser }) {
+    const id = String(outputId || '').trim();
+    const row = db.prepare('SELECT * FROM production_outputs WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Catatan output tidak ditemukan.' };
+    db.prepare('DELETE FROM production_outputs WHERE id = ?').run(id);
+    logAudit(byUser || 'Produksi', 'Menghapus catatan output ' + row.stage + ' (' + row.color + '/' + row.size + ': ' + row.qty_good + ' pcs)', row.prod_id + ' / ' + id);
+    notifyChange('production_output', { prodId: row.prod_id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function recordExportCarton({ prodId, cartonNo, cartonCount, packingType, items, grossWeight, netWeight, note, byUser }) {
+    const cleanProd = String(prodId || '').trim();
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const cleanCtnNo = String(cartonNo || '').trim();
+    if (!cleanCtnNo) return { ok: false, error: 'Nomor Karton (mis. CTN-001 atau 001-010) wajib diisi.' };
+    const cCount = Math.max(1, Math.round(Number(cartonCount) || 1));
+    const pType = packingType === 'ASSORTED' ? 'ASSORTED' : 'SOLID';
+    const cleanItems = (Array.isArray(items) ? items : []).map((it) => {
+      const col = String(it.color || '').trim();
+      const sz = String(it.size || '').trim();
+      const qpc = Math.max(0, Math.round(Number(it.qtyPerCarton) || 0));
+      return { color: col, size: sz, qtyPerCarton: qpc, totalQty: qpc * cCount };
+    }).filter((it) => it.color && it.size && it.qtyPerCarton > 0);
+    if (!cleanItems.length) {
+      return { ok: false, error: 'Minimal 1 baris isi karton (Warna, Ukuran, Qty/Karton > 0) wajib diisi.' };
+    }
+    const totalPcs = cleanItems.reduce((a, x) => a + x.totalQty, 0);
+    const id = 'CTN-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+    db.prepare(`
+      INSERT INTO export_cartons
+      (id, prod_id, job_code, carton_no, carton_count, packing_type, items_json, total_pcs, gross_weight, net_weight, status, packed_by, verified_by, verified_at, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Dipacking', ?, '', '', ?, ?)
+    `).run(
+      id,
+      cleanProd,
+      prod.job_code,
+      cleanCtnNo,
+      cCount,
+      pType,
+      JSON.stringify(cleanItems),
+      totalPcs,
+      Math.max(0, Number(grossWeight) || 0),
+      Math.max(0, Number(netWeight) || 0),
+      byUser || 'Produksi',
+      String(note || '').trim(),
+      nowStr()
+    );
+
+    logAudit(
+      byUser || 'Produksi',
+      'Catat Packing Ekspor ' + cleanCtnNo + ' (' + cCount + ' ktn · ' + totalPcs + ' pcs · ' + pType + ')',
+      cleanProd + ' / Job ' + prod.job_code
+    );
+    notifyChange('export_carton', { prodId: cleanProd, jobCode: prod.job_code });
+    return { ok: true, id: id, totalPcs: totalPcs, state: getStateSnapshot() };
+  }
+
+  function updateExportCartonStatus({ cartonId, status, byUser }) {
+    const id = String(cartonId || '').trim();
+    const st = String(status || '').trim();
+    if (!['Dipacking', 'QC Lulus', 'Siap Ekspor'].includes(st)) {
+      return { ok: false, error: 'Status karton tidak valid.' };
+    }
+    const row = db.prepare('SELECT * FROM export_cartons WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Data karton tidak ditemukan.' };
+    db.prepare('UPDATE export_cartons SET status = ?, verified_by = ?, verified_at = ? WHERE id = ?')
+      .run(st, byUser || 'QC', nowStr(), id);
+    logAudit(byUser || 'QC', 'Mengubah status karton ' + row.carton_no + ' menjadi ' + st, row.prod_id + ' / ' + id);
+    notifyChange('export_carton', { prodId: row.prod_id });
+    return { ok: true, state: getStateSnapshot() };
+  }
+
+  function deleteExportCarton({ cartonId, byUser }) {
+    const id = String(cartonId || '').trim();
+    const row = db.prepare('SELECT * FROM export_cartons WHERE id = ?').get(id);
+    if (!row) return { ok: false, error: 'Data karton tidak ditemukan.' };
+    db.prepare('DELETE FROM export_cartons WHERE id = ?').run(id);
+    logAudit(byUser || 'Produksi', 'Menghapus catatan karton ekspor ' + row.carton_no + ' (' + row.total_pcs + ' pcs)', row.prod_id + ' / ' + id);
+    notifyChange('export_carton', { prodId: row.prod_id });
     return { ok: true, state: getStateSnapshot() };
   }
 
@@ -2353,6 +2736,12 @@ function createDbInstance(customDbPath, opts) {
     clearWarehouseScans: clearWarehouseScans,
     startProductionOrder: startProductionOrder,
     updateProductionStatus: updateProductionStatus,
+    saveProductionTargets: saveProductionTargets,
+    recordProductionOutput: recordProductionOutput,
+    deleteProductionOutput: deleteProductionOutput,
+    recordExportCarton: recordExportCarton,
+    updateExportCartonStatus: updateExportCartonStatus,
+    deleteExportCarton: deleteExportCarton,
     recordLabelIssuance: recordLabelIssuance,
     recordQcScan: recordQcScan,
     resetToDemo: seedDatabase,
