@@ -2628,41 +2628,107 @@
     });
   }
 
+  function srNextStepHint(s) {
+    if (s.decision === 'TAHAN') return 'Ditahan Marketing — tinjau catatan alasan lalu putuskan ulang atau eskalasi.';
+    if (s.decision === 'TOLAK') return 'Ditolak Marketing — Bagian Sample perlu memperbaiki dan periksa ulang.';
+    if (s.status === 'Diminta') return 'Menunggu Petugas Gudang mengeluarkan label sesuai BOM & kode kantong (Titik 2).';
+    if (s.status === 'Label dikeluarkan') return 'Menunggu Bagian Sample mengonfirmasi penerimaan isi kantong label (Titik 3).';
+    if (s.status === 'Diterima sample') return 'Sample sedang diproses/dijahit — Bagian Sample menandai selesai jika baju siap diperiksa.';
+    if (s.status === 'Sample selesai') return 'Menunggu Pemeriksaan Akhir 100% kamera per potong oleh Bagian Sample / QC (Titik 4).';
+    if (s.status === 'Lulus periksa') return 'Menunggu Marketing mengunggah bukti kirim RWBILL/AWB dan mengirim ke buyer.';
+    if (s.status === 'Terkirim') {
+      if (s.buyerFeedback && s.buyerFeedback.status === 'Approved') return 'Sample sudah Approved by Buyer — siap lanjut ke Monitoring Produksi Massal (UI-10).';
+      if (s.buyerFeedback && s.buyerFeedback.status === 'Rejected') return 'Sample Rejected by Buyer — Marketing dapat membuat Sample Request Round berikutnya.';
+      return 'Sample sudah terkirim ke buyer — menunggu pencatatan Respon Buyer (Approved / Rejected).';
+    }
+    return '';
+  }
+
+  function isSrActionableForMe(s) {
+    if (canAct('sr', 'release') && s.status === 'Diminta') return true;
+    if (canAct('sr', 'sample') && (s.status === 'Label dikeluarkan' || s.status === 'Diterima sample' || s.status === 'Sample selesai')) return true;
+    if (canAct('final', 'act') && s.status === 'Sample selesai') return true;
+    if (canAct('sr', 'marketing') && (s.status === 'Lulus periksa' || (s.status === 'Terkirim' && !s.buyerFeedback) || s.decision === 'TAHAN')) return true;
+    return false;
+  }
+
   function viewSr() {
     if (!state.srFilter) state.srFilter = { q: '', status: '' };
+    var allSrs = state.srs || [];
     var list = filteredSrs();
     var sel = state.selectedSr ? findSr(state.selectedSr) : (list[0] || null);
-    if (sel && !state.selectedSr) state.selectedSr = sel.id;
+    if (!sel && list.length) {
+      sel = list[0];
+      state.selectedSr = sel.id;
+    } else if (sel && !state.selectedSr) {
+      state.selectedSr = sel.id;
+    }
     var permLabel = { view: 'Lihat Saja', release: 'Keluarkan Label', sample: 'Terima & Periksa Sample', marketing: 'Buat & Putuskan', full: 'Semua Aksi' }[rolePerm('sr')] || rolePerm('sr');
     var curSt = state.srFilter.status || '';
+    var cntDiminta = allSrs.filter(function (s) { return s.status === 'Diminta'; }).length;
+    var cntSample = allSrs.filter(function (s) { return s.status === 'Label dikeluarkan' || s.status === 'Diterima sample' || s.status === 'Sample selesai'; }).length;
+    var cntLulus = allSrs.filter(function (s) { return s.status === 'Lulus periksa'; }).length;
+    var cntTerkirim = allSrs.filter(function (s) { return s.status === 'Terkirim'; }).length;
     var stTabs = [
-      { k: '', l: 'Semua (' + state.srs.length + ')' },
-      { k: 'Diminta', l: 'Diminta' },
-      { k: 'SAMPLE', l: 'Di Sample' },
-      { k: 'Lulus periksa', l: 'Lulus Periksa' },
-      { k: 'Terkirim', l: 'Terkirim' }
+      { k: '', l: 'Semua', c: allSrs.length },
+      { k: 'Diminta', l: 'Diminta', c: cntDiminta },
+      { k: 'SAMPLE', l: 'Di Sample', c: cntSample },
+      { k: 'Lulus periksa', l: 'Lulus', c: cntLulus },
+      { k: 'Terkirim', l: 'Terkirim', c: cntTerkirim }
     ];
 
-    return '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><div class="muted small" style="word-break:break-word;line-height:1.6">Alur status (S-04): ' + R.SR_FLOW.join(' → ') + ' · <span class="badge info">Hak Akses: ' + esc(permLabel) + '</span></div>' +
-      (canAct('sr', 'marketing') ? '<button class="btn primary" data-act="newSr">+ Buat Sample Request</button>' : '') + '</div>' +
+    return '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+        '<div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">' +
+          '<span class="badge info">Hak Akses: ' + esc(permLabel) + '</span>' +
+          (role() === 'admin' && rolePerm('sr') === 'view' ? '<button type="button" class="btn sm" data-act="go" data-arg="settings" title="Buka Matriks Hak Akses untuk memberi Admin izin penuh jika diperlukan">⚙ Atur Hak Akses</button>' : '') +
+        '</div>' +
+        (canAct('sr', 'marketing') ? '<button class="btn primary" data-act="newSr">+ Buat Sample Request</button>' : '') +
+      '</div>' +
       '<div class="sr-master-detail">' +
-        '<div class="card">' +
-          '<div class="row between mb" style="gap:6px;flex-wrap:wrap"><h2 style="margin:0">Daftar Permintaan</h2><span class="small muted">' + list.length + ' dari ' + state.srs.length + '</span></div>' +
-          '<input type="search" id="srSearchQ" placeholder="🔍 Cari ID, Job, Style, Warna, Ukuran, RWBILL..." value="' + esc(state.srFilter.q || '') + '" class="mb">' +
-          '<div class="row mb" style="gap:4px;flex-wrap:wrap">' +
+        '<div class="card sr-list-panel">' +
+          '<div class="row between mb" style="gap:6px;flex-wrap:wrap"><h2 style="margin:0">Daftar Permintaan</h2><span class="badge">' + list.length + ' / ' + allSrs.length + '</span></div>' +
+          '<div class="sr-search-wrap mb">' +
+            '<span class="po-search-ico">🔍</span>' +
+            '<input type="search" id="srSearchQ" placeholder="Cari ID, Job, Style, Warna, Ukuran, AWB…" value="' + esc(state.srFilter.q || '') + '">' +
+            (state.srFilter.q ? '<button type="button" class="btn sm po-clear-btn" data-act="srClearSearch" title="Hapus pencarian">✕</button>' : '') +
+          '</div>' +
+          '<div class="sr-filter-pills mb">' +
             stTabs.map(function (t) {
-              return '<button type="button" class="btn sm' + (curSt === t.k ? ' primary' : '') + '" data-act="srFilterStatus" data-arg="' + esc(t.k) + '">' + esc(t.l) + '</button>';
+              return '<button type="button" class="sr-pill' + (curSt === t.k ? ' active' : '') + '" data-act="srFilterStatus" data-arg="' + esc(t.k) + '">' +
+                esc(t.l) + ' <span class="sr-pill-cnt">' + t.c + '</span></button>';
             }).join('') +
           '</div>' +
-          '<div class="table-wrap"><table class="sr-table"><thead><tr><th>ID</th><th>Buyer / Style</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>' +
+          '<div class="sr-list">' +
           (list.length ? list.map(function (s) {
+            var isActive = sel && sel.id === s.id;
+            var needAct = isSrActionableForMe(s);
+            var activeRpl = (state.srReplacements || []).filter(function (r) { return r.srId === s.id && (r.status === 'Diminta' || r.status === 'Dikeluarkan Gudang'); }).length;
             var fbBadge = s.buyerFeedback
-              ? (s.buyerFeedback.status === 'Approved' ? '<br><span class="badge ok">✓ Buyer Approved</span>' : '<br><span class="badge ng">✖ Buyer Rejected</span>')
+              ? (s.buyerFeedback.status === 'Approved' ? '<span class="badge ok">✓ Approved</span>' : '<span class="badge ng">✖ Rejected</span>')
               : '';
-            return '<tr style="cursor:pointer' + (sel && sel.id === s.id ? ';background:#eff6ff' : '') + '" data-act="openSr" data-arg="' + s.id + '"><td><strong>' + s.id + '</strong><div class="small muted">' + esc(s.sampleType ? s.sampleType.replace(/\s*\(.+\)/, '') : 'PP Sample') + ' · R' + (s.submissionRound || 1) + '</div><div class="small muted">kirim ' + esc(s.shipDate) + '</div></td><td>' + esc(s.buyer) + '<div class="small muted">' + (s.jobCode ? '[' + esc(s.jobCode) + '] ' : '') + esc(s.style) + ' · ' + esc(s.color) + '</div></td><td>' + esc(s.size) + ' × ' + s.qty + '</td><td>' + statusBadge(s.status) + (s.decision ? '<br>' + decisionBadge(s.decision) : '') + fbBadge + '</td></tr>';
-          }).join('') : '<tr><td colspan="4" class="muted">Tidak ada Sample Request yang cocok.</td></tr>') + '</tbody></table></div>' +
+            return '<button type="button" class="sr-item-card' + (isActive ? ' active' : '') + (needAct ? ' actionable' : '') + '" data-act="openSr" data-arg="' + esc(s.id) + '">' +
+              '<div class="sr-item-top">' +
+                '<span class="sr-item-id">' + esc(s.id) + '</span>' +
+                '<span class="sr-item-badges">' + statusBadge(s.status) + (s.decision ? ' ' + decisionBadge(s.decision) : '') + (fbBadge ? ' ' + fbBadge : '') + '</span>' +
+              '</div>' +
+              '<div class="sr-item-mid">' +
+                '<strong>' + esc(s.buyer) + '</strong>' +
+                (s.jobCode ? ' · <span class="sr-item-job">' + esc(s.jobCode) + '</span>' : '') +
+                ' · <span>' + esc(s.style) + '</span>' +
+              '</div>' +
+              '<div class="sr-item-bot">' +
+                '<span>' + esc(s.color) + ' · <strong>' + esc(s.size) + '</strong> × ' + Number(s.qty || 0) + ' pcs</span>' +
+                '<span class="muted">R' + (s.submissionRound || 1) + ' · ' + esc(s.shipDate) + '</span>' +
+              '</div>' +
+              ((needAct || activeRpl) ? '<div class="sr-item-tags">' +
+                (needAct ? '<span class="badge info">⚡ Perlu tindakan Anda</span>' : '') +
+                (activeRpl ? '<span class="badge warn">↻ ' + activeRpl + ' penggantian aktif</span>' : '') +
+              '</div>' : '') +
+            '</button>';
+          }).join('') : '<div class="empty-state" style="padding:18px 12px"><p class="small muted" style="margin:0">Tidak ada Sample Request yang cocok dengan filter.</p></div>') +
+          '</div>' +
         '</div>' +
-        '<div class="card" id="srDetailCard">' + (sel ? srDetail(sel) : '<p class="muted">Pilih Sample Request untuk melihat detail dan tindakan.</p>') + '</div>' +
+        '<div class="card sr-detail-panel" id="srDetailCard">' + (sel ? srDetail(sel) : '<div class="empty-state"><p class="muted">Pilih salah satu Sample Request di sebelah kiri untuk melihat detail dan tindakan.</p></div>') + '</div>' +
       '</div>';
   }
 
@@ -2713,10 +2779,18 @@
     var stepNum = idx >= 0 ? idx + 1 : 1;
     var pct = Math.round((stepNum / totalSteps) * 100);
     var curStateCls = s.decision === 'TOLAK' ? 'ng' : s.decision === 'TAHAN' ? 'warn' : s.status === 'Terkirim' ? 'ok' : 'current';
+    var nextHint = srNextStepHint(s);
 
-    return '<div class="row between" style="gap:6px;flex-wrap:wrap"><h2>' + esc(s.id) + '</h2><div class="row" style="gap:4px;flex-wrap:wrap">' +
-      '<span class="badge info">' + esc(s.sampleType || 'PP Sample') + ' · Round #' + (s.submissionRound || 1) + '</span>' +
-      statusBadge(s.status) + (s.decision ? decisionBadge(s.decision) : '') + '</div></div>' +
+    return '<div class="sr-det-head">' +
+        '<div>' +
+          '<h2 style="margin:0">' + esc(s.id) + '</h2>' +
+          '<div class="small muted" style="margin-top:2px">' + esc(s.buyer) + (s.jobCode ? ' · Job <strong>' + esc(s.jobCode) + '</strong>' : '') + ' · Style <strong>' + esc(s.style) + '</strong></div>' +
+        '</div>' +
+        '<div class="row" style="gap:4px;flex-wrap:wrap">' +
+          '<span class="badge info">' + esc(s.sampleType || 'PP Sample') + ' · R' + (s.submissionRound || 1) + '</span>' +
+          statusBadge(s.status) + (s.decision ? decisionBadge(s.decision) : '') +
+        '</div>' +
+      '</div>' +
       '<div class="flow-box">' +
         '<div class="row between small mb" style="margin-bottom:6px">' +
           '<span><strong>Tahap ' + stepNum + ' dari ' + totalSteps + ':</strong> ' + esc(s.status) + (s.decision === 'TAHAN' ? ' (Ditahan Marketing)' : s.decision === 'TOLAK' ? ' (Ditolak Marketing)' : '') + '</span>' +
@@ -2734,20 +2808,40 @@
           '</div>';
         }).join('') + '</div>' +
       '</div>' +
-      '<div class="table-wrap"><table class="sr-detail-table"><tbody>' +
-      '<tr><th>Buyer / Job</th><td>' + esc(s.buyer) + (s.jobCode ? ' · <span class="badge info">' + esc(s.jobCode) + '</span>' : '') + (s.season ? ' · <span class="small muted">' + esc(s.season) + '</span>' : '') + '</td></tr>' +
-      '<tr><th>Style · warna · ukuran</th><td><strong>' + esc(s.style) + '</strong> · ' + esc(s.color) + ' · <strong>' + esc(s.size) + '</strong>' + (targetUpc ? ' · UPC: <code>' + esc(targetUpc) + '</code>' : '') + '</td></tr>' +
-      '<tr><th>Jenis / Putaran</th><td>' + esc(s.sampleType || 'Pre-Production (PP Sample)') + ' · <strong>Round #' + (s.submissionRound || 1) + '</strong> · ' + s.qty + ' pcs</td></tr>' +
-      (s.destination || s.packMethod ? '<tr><th>Tujuan / Metode Kemas</th><td>' + esc(s.destination || '-') + (s.packMethod ? ' · ' + esc(s.packMethod) : '') + '</td></tr>' : '') +
-      (s.attnBuyer ? '<tr><th>Penerima Buyer (Attn)</th><td>' + esc(s.attnBuyer) + '</td></tr>' : '') +
-      '<tr><th>Label wajib BOM</th><td>' + s.requiredLabels.map(esc).join(', ') + '</td></tr>' +
-      '<tr><th>Target tanggal kirim</th><td>' + esc(s.shipDate) + '</td></tr>' +
-      '<tr><th>Kode kantong</th><td>' + esc(s.bagCode || '-') + '</td></tr>' +
-      (s.notes ? '<tr><th>Instruksi ke Sample</th><td>' + esc(s.notes) + '</td></tr>' : '') +
-      (s.source ? '<tr><th>Sumber</th><td>' + esc(s.source) + '</td></tr>' : '') +
-      (s.decision ? '<tr><th>Keputusan marketing</th><td>' + decisionBadge(s.decision) + ' ' + esc(s.decisionNote || '') + '</td></tr>' : '') +
-      (esc30 && s.decision === 'TAHAN' ? '<tr><th>TAHAN sejak</th><td>' + esc(s.heldSince) + ' (' + esc30.days + ' hari) ' + (esc30.escalate ? '<span class="badge ng">Eskalasi ke atasan (D-06)</span>' : '') + '</td></tr>' : '') +
-      '</tbody></table></div>' +
+      '<div class="sr-action-bar' + (acts ? ' has-acts' : '') + '">' +
+        '<div class="small" style="line-height:1.45"><strong>📌 Status &amp; Langkah Selanjutnya:</strong> ' + esc(nextHint) + '</div>' +
+        (acts
+          ? '<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:8px">' + acts + '</div>'
+          : '<div class="small muted" style="margin-top:6px">Tidak ada tombol aksi untuk peran <strong>' + esc(D.ROLES[role()] || role()) + '</strong> pada tahap ini.' +
+            (role() === 'admin' && rolePerm('sr') === 'view' ? ' <a href="#" data-act="go" data-arg="settings" style="color:var(--accent);font-weight:600">Aktifkan izin Admin di Matriks Hak Akses →</a>' : '') +
+            '</div>') +
+      '</div>' +
+      '<div class="sr-info-grid">' +
+        '<div class="sr-info-box">' +
+          '<div class="sr-info-title">Identitas Sample &amp; SKU</div>' +
+          '<div class="sr-kv"><span>Buyer / Job</span><strong>' + esc(s.buyer) + (s.jobCode ? ' · <span class="badge info">' + esc(s.jobCode) + '</span>' : '') + (s.season ? ' <span class="small muted">(' + esc(s.season) + ')</span>' : '') + '</strong></div>' +
+          '<div class="sr-kv"><span>Style / Warna</span><strong>' + esc(s.style) + ' · ' + esc(s.color) + '</strong></div>' +
+          '<div class="sr-kv"><span>Ukuran &amp; Qty</span><strong>' + esc(s.size) + ' × ' + Number(s.qty || 0) + ' pcs</strong>' + (targetUpc ? ' · <code>' + esc(targetUpc) + '</code>' : '') + '</div>' +
+          '<div class="sr-kv"><span>Kode Kantong</span><strong>' + esc(s.bagCode || 'Belum dikeluarkan') + '</strong></div>' +
+        '</div>' +
+        '<div class="sr-info-box">' +
+          '<div class="sr-info-title">Target Kirim &amp; Instruksi</div>' +
+          '<div class="sr-kv"><span>Target Kirim</span><strong>' + esc(s.shipDate) + '</strong></div>' +
+          '<div class="sr-kv"><span>Tujuan / Kemas</span><strong>' + esc(s.destination || '-') + (s.packMethod ? ' · ' + esc(s.packMethod) : '') + '</strong></div>' +
+          '<div class="sr-kv"><span>Penerima (Attn)</span><strong>' + esc(s.attnBuyer || '-') + '</strong></div>' +
+          '<div class="sr-kv"><span>Sumber / Catatan</span><span>' + esc(s.notes || s.source || '-') + '</span></div>' +
+        '</div>' +
+      '</div>' +
+      (s.decision ? '<div class="notice ' + (s.decision === 'TOLAK' ? 'ng' : s.decision === 'TAHAN' ? 'warn' : 'ok') + ' small mt">' +
+        '<strong>Keputusan Marketing:</strong> ' + decisionBadge(s.decision) + ' ' + esc(s.decisionNote || '') +
+        (esc30 && s.decision === 'TAHAN' ? ' · <strong>TAHAN sejak ' + esc(s.heldSince) + ' (' + esc30.days + ' hari)</strong> ' + (esc30.escalate ? '<span class="badge ng">Eskalasi (D-06)</span>' : '') : '') +
+      '</div>' : '') +
+      '<div class="sr-info-box mt">' +
+        '<div class="sr-info-title">🏷 Komponen Label Wajib BOM (' + (s.requiredLabels || []).length + ')</div>' +
+        '<div class="bom-pills">' + (s.requiredLabels || []).map(function (lbl) {
+          return '<span class="bom-pill">' + esc(lbl) + '</span>';
+        }).join('') + '</div>' +
+      '</div>' +
       (s.refDocs && s.refDocs.length ?
         '<div class="card mt" style="background:#f8fafc">' +
         '<h3 style="margin:0 0 6px">📎 Dokumen Acuan BOM / Submission Form (' + s.refDocs.length + ')</h3>' +
@@ -2829,10 +2923,10 @@
               '</div></td></tr>';
           }).join('') + '</tbody></table></div></div>';
       })() +
-      '<div class="row mt" style="gap:6px;flex-wrap:wrap">' + (acts || '<span class="small muted">Tidak ada tindakan untuk peran/hak akses Anda pada status ini.</span>') + '</div>' +
-      '<h3 class="mt">Jejak serah terima (S-07)</h3><ul class="small">' + s.history.map(function (h) {
-        return '<li><strong>' + esc(h.status) + '</strong> · ' + esc(h.by) + ' · ' + esc(h.at) + (h.note ? ' · ' + esc(h.note) : '') + '</li>';
-      }).join('') + '</ul>';
+      '<div class="sr-info-box mt"><div class="sr-info-title">🕒 Jejak Serah Terima (S-07 · ' + (s.history || []).length + ' catatan)</div>' +
+      '<ul class="sr-timeline">' + (s.history || []).map(function (h) {
+        return '<li><span class="sr-tl-dot"></span><div><strong>' + esc(h.status) + '</strong> <span class="muted">· ' + esc(h.by) + ' · ' + esc(h.at) + '</span>' + (h.note ? '<div class="small muted">' + esc(h.note) + '</div>' : '') + '</div></li>';
+      }).join('') + '</ul></div>';
   }
 
   function bomPresetFor(buyer, jobPos) {
@@ -3775,7 +3869,8 @@
 
   function receiptDecide(id, decision) {
     var r = state.receipts.filter(function (x) { return x.id === id; })[0];
-    modal('<h2>Keputusan ' + decision + ' · ' + id + '</h2><form id="rdForm" class="grid"><label class="field"><span>Catatan alasan (wajib, D-03)</span><textarea id="rdNote" rows="3" required></textarea></label>' +
+    if (!r) return;
+    modal('<h2>Keputusan ' + esc(decision) + ' · ' + esc(id) + '</h2><form id="rdForm" class="grid"><label class="field"><span>Catatan alasan (wajib, D-03)</span><textarea id="rdNote" rows="3" required></textarea></label>' +
       '<div class="row"><button class="btn primary" type="submit">Simpan</button><button class="btn" type="button" data-act="closeModal">Batal</button></div></form>');
     document.getElementById('rdForm').addEventListener('submit', function (e) {
       e.preventDefault();
@@ -3793,9 +3888,16 @@
   function viewPo() {
     var canUpload = canAct('po', 'upload');
     if (state.poTab === 'upload' && !canUpload) state.poTab = 'list';
-    var tabs = [['list', 'PO dan revisi'], ['tools', 'Validasi UPC dan normalisasi ukuran']];
-    if (canUpload) tabs.splice(1, 0, ['upload', 'Unggah Excel + PDF']);
-    return '<div class="tabs">' + tabs.map(function (t) { return '<button class="tab' + (state.poTab === t[0] ? ' active' : '') + '" data-act="poTab" data-arg="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
+    var permLabel = { view: 'Lihat Saja', upload: 'Unggah PO / PDF', activate: 'Aktifkan Revisi', full: 'Unggah & Aktifkan' }[rolePerm('po')] || rolePerm('po');
+    var tabs = [['list', 'PO dan revisi (' + state.pos.length + ')'], ['tools', 'Validasi UPC & Ukuran']];
+    if (canUpload) tabs.splice(1, 0, ['upload', '+ Unggah Excel / PDF']);
+    return '<div class="row between mb" style="gap:8px;flex-wrap:wrap">' +
+        '<div class="tabs" style="margin-bottom:0">' + tabs.map(function (t) { return '<button class="tab' + (state.poTab === t[0] ? ' active' : '') + '" data-act="poTab" data-arg="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
+        '<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">' +
+          '<span class="badge info">Hak Akses: ' + esc(permLabel) + '</span>' +
+          (role() === 'admin' && rolePerm('po') === 'view' ? '<button type="button" class="btn sm" data-act="go" data-arg="settings" title="Buka Matriks Hak Akses untuk memberi Admin izin Unggah & Aktifkan">⚙ Atur Hak Akses</button>' : '') +
+        '</div>' +
+      '</div>' +
       (state.poTab === 'upload' && canUpload ? poUploadView() : state.poTab === 'tools' ? poToolsView() : poListView());
   }
 
@@ -3803,6 +3905,19 @@
     var v = String((po && (po.vpoNumber || po.poNumber)) || '').toUpperCase().trim();
     var m = v.match(/^(\d+[A-Z])\b/);
     return m ? m[1] : '';
+  }
+
+  function vpoSortOrder(po) {
+    var order = ['1A', '2A', '3A', '5A', '1K', '2K', '3K', '4L', '5L', '7L', '8L'];
+    var pref = inferVpoPrefix(po);
+    var idx = order.indexOf(pref);
+    return (idx >= 0 ? String(idx).padStart(2, '0') : '99') + '_' + String((po && (po.vpoNumber || po.poNumber)) || '');
+  }
+
+  function latestReceiptForPoNumber(poNumber) {
+    var list = (state.receipts || []).filter(function (r) { return r.poNumber === poNumber; });
+    var accepted = list.filter(function (r) { return r.decision === 'TERIMA'; })[0];
+    return accepted || list[0] || null;
   }
 
   function renderJobBomPills(jobPos, buyer) {
@@ -3832,7 +3947,7 @@
     var ps = state.poSearch || { q: '', buyer: '', status: '', mode: '' };
     var buyers = [];
     state.pos.forEach(function (p) { if (p.buyer && buyers.indexOf(p.buyer) === -1) buyers.push(p.buyer); });
-    ['Joe Fresh', "Carter's"].forEach(function (b) { if (buyers.indexOf(b) === -1) buyers.push(b); });
+    if (!buyers.length) buyers = ['Joe Fresh', "Carter's COM"];
     var hasFilter = !!(ps.q || ps.buyer || ps.status || ps.mode);
     return '<div class="po-search-bar card mb">' +
       '<div class="po-search-grid">' +
@@ -3883,7 +3998,9 @@
     });
 
     return groupOrder.map(function (jobKey) {
-      var entries = grouped[jobKey];
+      var entries = grouped[jobKey].slice().sort(function (a, b) {
+        return vpoSortOrder(a.po).localeCompare(vpoSortOrder(b.po));
+      });
       var isSingle = jobKey === '(PO Tunggal / Tanpa Kode Job)';
       var allJobPos = isSingle
         ? entries.map(function (e) { return e.po; })
@@ -3894,13 +4011,20 @@
       var pendingInJob = entries.filter(function (e) {
         return (e.po.revisions || []).some(function (x) { return x.status === 'Menunggu aktivasi'; });
       });
+      var receivedInJob = allJobPos.filter(function (x) {
+        var rc = latestReceiptForPoNumber(x.poNumber);
+        return rc && rc.decision === 'TERIMA';
+      }).length;
+      var plCountInJob = allJobPos.reduce(function (acc, x) { return acc + packingListsForPo(x).length; }, 0);
 
       return '<div class="job-group">' +
         '<div class="job-head"><div>' +
-        '<div class="row" style="gap:8px;align-items:center"><h2 style="margin:0">' + (isSingle ? 'PO Tanpa Kode Job' : 'Job ' + esc(jobKey)) + '</h2>' +
+        '<div class="row" style="gap:6px;align-items:center;flex-wrap:wrap"><h2 style="margin:0">' + (isSingle ? 'PO Tanpa Kode Job' : 'Job ' + esc(jobKey)) + '</h2>' +
         '<span class="badge info">' + entries.length + (entries.length !== allJobPos.length ? '/' + allJobPos.length : '') + ' VPO</span>' +
         '<span class="badge">' + esc(first.buyer) + '</span>' +
         (styles.length ? '<span class="badge">Style: ' + esc(styles.join(', ')) + '</span>' : '') +
+        '<span class="badge ' + (receivedInJob === allJobPos.length && allJobPos.length ? 'ok' : (receivedInJob > 0 ? 'warn' : '')) + '">Gudang: ' + receivedInJob + '/' + allJobPos.length + ' TERIMA</span>' +
+        (plCountInJob > 0 ? '<span class="badge">' + plCountInJob + ' PL</span>' : '') +
         '</div>' + renderJobBomPills(allJobPos, first.buyer) + '</div>' +
         '<div class="row" style="gap:6px;flex-wrap:wrap">' +
         (canActivate && pendingInJob.length > 1 ? '<button class="btn sm ok" data-act="poActivateJob" data-arg="' + esc(jobKey) + '">✓ Aktifkan Semua (' + pendingInJob.length + ')</button>' : '') +
@@ -3909,7 +4033,7 @@
         '</div>' +
 
         '<div class="vpo-list-wrap"><table class="vpo-compact-table"><thead><tr>' +
-        '<th>VPO</th><th>Jenis Label</th><th>Supplier</th><th>Item / Qty</th><th>Mode</th><th>Revisi</th><th>Packing List</th><th></th>' +
+        '<th>VPO</th><th>Jenis Label</th><th>Supplier</th><th>SKU &amp; Qty</th><th>Mode</th><th>Revisi</th><th>Gudang</th><th>Packing List</th><th></th>' +
         '</tr></thead><tbody>' +
         entries.map(function (entry) {
           var p = entry.po;
@@ -3920,12 +4044,20 @@
           var claimDays = p.claimWindowDays || 5;
           var totalQty = (p.items || []).reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
           var itemCount = (p.items || []).length;
+          var rcv = latestReceiptForPoNumber(p.poNumber);
+          var isReceivedOk = rcv && rcv.decision === 'TERIMA';
+          var rcvBadge = rcv
+            ? decisionBadge(rcv.decision) + '<div class="small muted">' + esc(rcv.date) + '</div>'
+            : '<span class="badge">Belum terima</span>';
           var plBadge = pls.length
             ? (function () {
+                if (isReceivedOk) {
+                  return '<span class="badge ok">✓ ' + pls.length + ' PL</span><div class="small muted">' + esc(pls[0].receivedDate || '') + '</div>';
+                }
                 var c = formatClaimUi(pls[0].receivedDate, claimDays);
-                return '<span class="badge ' + c.tone + '">' + pls.length + ' · ' + esc(c.deadline) + '</span>';
+                return '<span class="badge ' + c.tone + '" title="Batas klaim supplier: ' + esc(c.label) + '">' + pls.length + ' PL · ' + esc(c.deadline) + '</span>';
               })()
-            : '<span class="small muted">0</span>';
+            : '<span class="small muted">Belum ada</span>';
           var hitHtml = hits.length
             ? '<div class="vpo-hit-note">cocok: ' + hits.slice(0, 2).map(function (h) {
                 return esc((h.color ? h.color + ' · ' : '') + h.size);
@@ -3935,13 +4067,14 @@
           return '<tr class="vpo-compact-row" data-act="openPoDetail" data-arg="' + esc(p.poNumber) + '">' +
             '<td data-label="VPO"><strong>' + esc(p.vpoNumber || p.poNumber) + '</strong>' +
             (p.buyerPo ? '<div class="small muted">PO# ' + esc(p.buyerPo) + '</div>' : '') + hitHtml + '</td>' +
-            '<td data-label="Jenis Label">' + esc(p.labelType) + '<div class="small muted">' + esc(p.color || '-') + '</div></td>' +
+            '<td data-label="Jenis Label"><strong>' + esc(p.labelType) + '</strong><div class="small muted">' + esc(p.color || '-') + '</div></td>' +
             '<td data-label="Supplier" class="small">' + esc(p.supplier) + '<div class="muted">klaim ' + claimDays + ' hr</div></td>' +
-            '<td data-label="Item / Qty"><strong>' + itemCount + '</strong> <span class="small muted">· ' + totalQty.toLocaleString('id-ID') + '</span></td>' +
+            '<td data-label="SKU & Qty"><strong>' + totalQty.toLocaleString('id-ID') + ' pcs</strong><div class="small muted">' + itemCount + ' SKU</div></td>' +
             '<td data-label="Mode"><span class="badge ' + (isBarcode ? 'info' : '') + '">' + (isBarcode ? 'Barcode' : 'Visual') + '</span></td>' +
             '<td data-label="Revisi">' + (pending
-              ? '<span class="badge warn">' + esc(pending.rev) + ' · Menunggu aktivasi</span>'
+              ? '<span class="badge warn">' + esc(pending.rev) + ' · Menunggu</span>'
               : '<span class="badge ok">' + esc(p.activeRevision) + ' · Aktif</span>') + '</td>' +
+            '<td data-label="Gudang">' + rcvBadge + '</td>' +
             '<td data-label="Packing List">' + plBadge + '</td>' +
             '<td class="vpo-detail-cell">' +
             (canActivate && pending ? '<button type="button" class="btn sm ok" data-act="poActivate" data-arg="' + esc(p.poNumber) + '" style="margin-right:8px">✓ Aktifkan ' + esc(pending.rev) + '</button>' : '') +
@@ -3955,19 +4088,22 @@
   function poDetailView(p) {
     var canActivate = canAct('po', 'activate');
     var canUpload = canAct('po', 'upload');
+    var canUploadPl = canUpload || canAct('scan', 'act');
     var pending = (p.revisions || []).filter(function (x) { return x.status === 'Menunggu aktivasi'; })[0];
     var isBarcode = R.isBarcodeLabelType(p.labelType, p.hasBarcode, p.buyer);
     var pls = packingListsForPo(p);
+    var rcv = latestReceiptForPoNumber(p.poNumber);
+    var isReceivedOk = rcv && rcv.decision === 'TERIMA';
     var claimDays = p.claimWindowDays || 5;
     var hasPendingUpc = (p.items || []).some(function (i) { return i.upcStatus === 'PENDING_LAYOUT' || i.upc === 'PENDING_LAYOUT'; });
     var tab = state.poDetailTab || 'summary';
     var items = p.items || [];
     var totalQty = items.reduce(function (a, i) { return a + (Number(i.qty) || 0); }, 0);
 
-    // Navigasi VPO sebelumnya / berikutnya dalam Job yang sama
-    var siblings = p.jobCode
+    // Navigasi VPO sebelumnya / berikutnya dalam Job yang sama (terurut sesuai BOM)
+    var siblings = (p.jobCode
       ? state.pos.filter(function (x) { return x.jobCode === p.jobCode; })
-      : state.pos;
+      : state.pos).slice().sort(function (a, b) { return vpoSortOrder(a).localeCompare(vpoSortOrder(b)); });
     var sibIdx = siblings.findIndex(function (x) { return x.poNumber === p.poNumber; });
     var prevPo = sibIdx > 0 ? siblings[sibIdx - 1] : null;
     var nextPo = (sibIdx !== -1 && sibIdx < siblings.length - 1) ? siblings[sibIdx + 1] : null;
@@ -3995,10 +4131,10 @@
       });
       tabBody =
         '<div class="metric-grid mb">' +
-        '<div class="metric"><span>Total Baris Item</span><strong>' + items.length + '</strong></div>' +
-        '<div class="metric"><span>Total Kuantitas</span><strong>' + totalQty.toLocaleString('id-ID') + '</strong></div>' +
-        '<div class="metric"><span>Packing List Masuk</span><strong>' + pls.length + '</strong></div>' +
-        '<div class="metric"><span>Riwayat Revisi</span><strong>' + (p.revisions || []).length + ' (' + esc(p.activeRevision) + ')</strong></div>' +
+        '<div class="metric"><span>Total SKU / Baris</span><strong>' + items.length + ' SKU</strong></div>' +
+        '<div class="metric"><span>Total Kuantitas</span><strong>' + totalQty.toLocaleString('id-ID') + ' pcs</strong></div>' +
+        '<div class="metric"><span>Penerimaan Gudang</span><strong>' + (rcv ? esc(rcv.decision) + ' (' + esc(rcv.date) + ')' : 'Belum diterima') + '</strong></div>' +
+        '<div class="metric"><span>Packing List &amp; Revisi</span><strong>' + pls.length + ' PL · ' + esc(p.activeRevision) + '</strong></div>' +
         '</div>' +
         '<h3>Ringkasan per Warna & Ukuran</h3>' +
         '<div class="table-wrap"><table><thead><tr><th>Warna</th><th>Jumlah Baris</th><th>Cakupan Ukuran</th><th>Total Qty</th></tr></thead><tbody>' +
@@ -4047,13 +4183,16 @@
     } else if (tab === 'pl') {
       tabBody =
         (pls.length
-          ? '<div class="table-wrap"><table><thead><tr><th>SJ / PL#</th><th>Tgl Terima</th><th>Total Qty</th><th>Batas Klaim</th></tr></thead><tbody>' +
+          ? '<div class="table-wrap"><table><thead><tr><th>SJ / PL#</th><th>Tgl Terima</th><th>Total Qty</th><th>Status / Batas Klaim</th></tr></thead><tbody>' +
             pls.map(function (pl) {
               var cInfo = formatClaimUi(pl.receivedDate, claimDays);
-              return '<tr><td><strong>' + esc(pl.dnNumber || pl.plNumber || pl.id) + '</strong><div class="small muted">' + esc(pl.fileName || '') + '</div></td><td>' + esc(pl.receivedDate) + '</td><td>' + Number(pl.totalQty || 0).toLocaleString('id-ID') + '</td><td><span class="badge ' + cInfo.tone + '">' + esc(cInfo.label) + '</span></td></tr>';
+              var claimCell = isReceivedOk
+                ? '<span class="badge ok">✓ Sudah TERIMA (' + esc(rcv.date) + ')</span><div class="small muted">Batas klaim: ' + esc(cInfo.deadline) + '</div>'
+                : '<span class="badge ' + cInfo.tone + '">' + esc(cInfo.label) + '</span>';
+              return '<tr><td><strong>' + esc(pl.dnNumber || pl.plNumber || pl.id) + '</strong><div class="small muted">' + esc(pl.fileName || '') + '</div></td><td>' + esc(pl.receivedDate) + '</td><td>' + Number(pl.totalQty || 0).toLocaleString('id-ID') + ' pcs</td><td>' + claimCell + '</td></tr>';
             }).join('') + '</tbody></table></div>'
           : '<div class="empty-state"><p class="small muted">Belum ada Packing List / Surat Jalan diunggah untuk VPO ini.</p>' +
-            (canUpload ? '<button class="btn sm primary mt" data-act="openPlModal" data-arg="' + esc(p.poNumber) + '">📦 Unggah Packing List</button>' : '') +
+            (canUploadPl ? '<button class="btn sm primary mt" data-act="openPlModal" data-arg="' + esc(p.poNumber) + '">📦 Unggah Packing List</button>' : '') +
             '</div>');
     } else {
       tabBody =
@@ -4094,9 +4233,10 @@
       '</div></div>' +
 
       '<div class="row mt" style="gap:6px;flex-wrap:wrap">' +
-      (canUpload ? '<button class="btn sm" data-act="openPlModal" data-arg="' + esc(p.poNumber) + '">📦 Unggah Packing List</button>' : '') +
+      (canUploadPl ? '<button class="btn sm" data-act="openPlModal" data-arg="' + esc(p.poNumber) + '">📦 Unggah Packing List</button>' : '') +
       (canUpload ? '<button class="btn sm" data-act="openPoRevUpload" data-arg="' + esc(p.poNumber) + '">⬆ Unggah Revisi</button>' : '') +
       (pending && canActivate ? '<button class="btn primary sm" data-act="poActivate" data-arg="' + esc(p.poNumber) + '">✓ Aktifkan ' + esc(pending.rev) + '</button>' : '') +
+      (canAct('scan', 'act') && !isReceivedOk ? '<button class="btn ok sm" data-act="openScanForPo" data-arg="' + esc(p.poNumber) + '">▣ Scan Penerimaan di Gudang →</button>' : '') +
       '</div>' +
 
       '<div class="tabs po-detail-tabs mt">' +
@@ -4794,54 +4934,122 @@
     var curToken = getDeviceToken();
     var boundDev = state.devices.filter(function (d) { return d.token === curToken; })[0];
     var tab = state.settingsTab || 'users';
+    var uFilter = state.userFilter || { q: '', role: '' };
+    var mRole = state.matrixRoleFilter || '';
 
     var tabsHtml = '<div class="tabs mb">' +
-      '<button type="button" class="tab' + (tab === 'users' ? ' active' : '') + '" data-act="settingsTab" data-arg="users">👤 Pengguna &amp; Perangkat (' + state.users.length + ' / ' + state.devices.length + ')</button>' +
+      '<button type="button" class="tab' + (tab === 'users' ? ' active' : '') + '" data-act="settingsTab" data-arg="users">👤 Pengguna (' + state.users.length + ')</button>' +
+      '<button type="button" class="tab' + (tab === 'devices' ? ' active' : '') + '" data-act="settingsTab" data-arg="devices">📱 Perangkat (' + state.devices.length + ')</button>' +
       '<button type="button" class="tab' + (tab === 'matrix' ? ' active' : '') + '" data-act="settingsTab" data-arg="matrix">🛡 Matriks Hak Akses</button>' +
-      '<button type="button" class="tab' + (tab === 'params' ? ' active' : '') + '" data-act="settingsTab" data-arg="params">⚙ Parameter &amp; Adapter Buyer</button>' +
+      '<button type="button" class="tab' + (tab === 'params' ? ' active' : '') + '" data-act="settingsTab" data-arg="params">⚙ Parameter &amp; Adapter</button>' +
       '</div>';
 
     if (tab === 'users') {
-      return tabsHtml + '<div class="grid g2"><div class="card">' +
-        '<div class="row between mb"><h2>Pengguna dan peran (U-01)</h2><button class="btn sm primary" data-act="addUser">+ Tambah Pengguna</button></div>' +
-        '<div class="table-wrap"><table><thead><tr><th>Nama</th><th>Peran</th><th>Status</th><th>Aksi</th></tr></thead><tbody>' +
-        state.users.map(function (u) {
-          return '<tr><td>' + esc(u.name) + '<div class="small muted">' + esc(u.username) + '</div></td><td><select data-user-role="' + esc(u.username) + '">' + Object.keys(D.ROLES).map(function (k) { return '<option value="' + k + '"' + (k === u.role ? ' selected' : '') + '>' + D.ROLES[k] + '</option>'; }).join('') + '</select></td><td>' +
-            (u.disabled ? '<span class="badge ng">Dicabut</span>' : '<span class="badge ok">Aktif</span>') + '</td><td><div class="row" style="gap:4px;flex-wrap:wrap">' +
-            '<button class="btn sm" data-act="changeUserPass" data-arg="' + esc(u.username) + '" title="Ganti kata sandi">🔑 Sandi</button>' +
-            (u.username !== state.user.username ? '<button class="btn sm" data-act="toggleUser" data-arg="' + esc(u.username) + '">' + (u.disabled ? 'Pulihkan' : 'Cabut') + '</button>' : '') +
+      var uq = String(uFilter.q || '').trim().toLowerCase();
+      var ur = String(uFilter.role || '');
+      var filteredUsers = state.users.filter(function (u) {
+        var okQ = !uq || (u.name + ' ' + u.username + ' ' + (D.ROLES[u.role] || u.role)).toLowerCase().indexOf(uq) !== -1;
+        var okR = !ur || u.role === ur;
+        return okQ && okR;
+      });
+      var activeUsersCount = state.users.filter(function (u) { return !u.disabled; }).length;
+
+      return tabsHtml + '<div class="card">' +
+        '<div class="row between mb" style="gap:10px;flex-wrap:wrap">' +
+          '<div><h2 style="margin:0">Manajemen Pengguna &amp; Peran (U-01)</h2>' +
+          '<div class="small muted">' + activeUsersCount + ' aktif dari ' + state.users.length + ' pengguna · perubahan peran &amp; kata sandi langsung tersimpan di server &amp; tercatat di Log Audit.</div></div>' +
+          '<button class="btn primary" type="button" data-act="addUser">+ Tambah Pengguna</button>' +
+        '</div>' +
+        '<div class="settings-filter-bar mb">' +
+          '<div class="sr-search-wrap" style="flex:1;min-width:200px">' +
+            '<span class="po-search-ico">🔍</span>' +
+            '<input type="search" id="usrSearchQ" placeholder="Cari nama lengkap atau username…" value="' + esc(uFilter.q || '') + '">' +
+          '</div>' +
+          '<select id="usrFilterRole" style="width:auto;min-width:170px;height:38px">' +
+            '<option value="">Semua Peran (' + Object.keys(D.ROLES).length + ')</option>' +
+            Object.keys(D.ROLES).map(function (k) {
+              var cnt = state.users.filter(function (u) { return u.role === k; }).length;
+              return '<option value="' + k + '"' + (ur === k ? ' selected' : '') + '>' + esc(D.ROLES[k]) + ' (' + cnt + ')</option>';
+            }).join('') +
+          '</select>' +
+          '<span class="badge">' + filteredUsers.length + ' / ' + state.users.length + ' akun</span>' +
+        '</div>' +
+        '<div class="table-wrap"><table class="wide-table settings-user-table"><thead><tr><th>Pengguna</th><th>Username</th><th>Peran / Hak Akses</th><th>Status</th><th style="text-align:right">Aksi</th></tr></thead><tbody>' +
+        (filteredUsers.length ? filteredUsers.map(function (u) {
+          var isMe = state.user && u.username === state.user.username;
+          return '<tr>' +
+            '<td><strong>' + esc(u.name) + '</strong>' + (isMe ? ' <span class="badge info">Anda</span>' : '') + '</td>' +
+            '<td><code>' + esc(u.username) + '</code></td>' +
+            '<td><select class="role-select" data-user-role="' + esc(u.username) + '"' + (isMe ? ' disabled title="Peran akun Admin aktif tidak dapat diubah sendiri"' : '') + '>' +
+              Object.keys(D.ROLES).map(function (k) { return '<option value="' + k + '"' + (k === u.role ? ' selected' : '') + '>' + esc(D.ROLES[k]) + '</option>'; }).join('') +
+            '</select></td>' +
+            '<td>' + (u.disabled ? '<span class="badge ng">Dicabut</span>' : '<span class="badge ok">Aktif</span>') + '</td>' +
+            '<td style="text-align:right"><div class="row" style="gap:6px;justify-content:flex-end;flex-wrap:nowrap">' +
+              '<button class="btn sm" type="button" data-act="changeUserPass" data-arg="' + esc(u.username) + '" title="Ganti kata sandi">🔑 Ganti Sandi</button>' +
+              (!isMe ? '<button class="btn sm' + (u.disabled ? ' ok' : ' ng') + '" type="button" data-act="toggleUser" data-arg="' + esc(u.username) + '">' + (u.disabled ? 'Pulihkan' : 'Cabut') + '</button>' : '') +
             '</div></td></tr>';
-        }).join('') + '</tbody></table></div><p class="small muted mt">Peran dan kata sandi dapat langsung diubah oleh Admin dan otomatis tercatat di log audit.</p></div>' +
-        '<div class="card"><div class="row between mb"><h2>Perangkat terdaftar (MB-06, MB-09)</h2><button class="btn sm primary" data-act="addDevice">+ Daftarkan perangkat</button></div>' +
-        '<div class="notice small mb"><div class="row between"><span>Token Browser Ini: <code>' + esc(curToken) + '</code> ' +
-        (boundDev ? '<span class="badge info">Terhubung ke ' + esc(boundDev.id) + '</span>' : '<span class="badge">Belum dipasangkan</span>') + '</span>' +
-        '</div></div>' +
-        '<div class="table-wrap"><table><thead><tr><th>Perangkat</th><th>Pemilik</th><th>Status</th><th></th></tr></thead><tbody>' +
+        }).join('') : '<tr><td colspan="5" class="muted">Tidak ada pengguna yang cocok dengan pencarian.</td></tr>') +
+        '</tbody></table></div></div>';
+    }
+
+    if (tab === 'devices') {
+      return tabsHtml + '<div class="card">' +
+        '<div class="row between mb" style="gap:10px;flex-wrap:wrap">' +
+          '<div><h2 style="margin:0">Perangkat Terdaftar (MB-06, MB-09)</h2>' +
+          '<div class="small muted">Daftarkan HP/Tablet/PC petugas agar bisa dipantau dan dicabut aksesnya jika hilang atau berganti petugas.</div></div>' +
+          '<button class="btn primary" type="button" data-act="addDevice">+ Daftarkan Perangkat Baru</button>' +
+        '</div>' +
+        '<div class="notice small mb" style="background:#f8fafc;border-color:#cbd5e1">' +
+          '<div class="row between" style="gap:8px;flex-wrap:wrap">' +
+            '<div><strong>Perangkat / Browser Saat Ini:</strong> <code>' + esc(curToken) + '</code> ' +
+              (boundDev ? '<span class="badge ok">✓ Terdaftar sebagai ' + esc(boundDev.id) + ' (' + esc(boundDev.owner) + ')</span>' : '<span class="badge">Belum dipasangkan</span>') +
+            '</div>' +
+            (!boundDev ? '<button class="btn sm primary" type="button" data-act="addDevice">Pasangkan Browser Ini</button>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>ID &amp; Jenis Perangkat</th><th>Token Browser</th><th>Pemilik</th><th>Terakhir Aktif</th><th>Status</th><th style="text-align:right">Aksi</th></tr></thead><tbody>' +
         (state.devices.length ? state.devices.map(function (d) {
           var isThis = d.token === curToken;
-          return '<tr><td><strong>' + d.id + '</strong> ' + (isThis ? '<span class="badge info">Browser Ini</span>' : '') + '<div class="small muted">' + esc(d.type) + '</div><div class="small" style="font-family:monospace;color:#64748b">Token: ' + (d.token || '-') + '</div></td><td>' + esc(d.owner) + '<div class="small muted">Terakhir: ' + esc(d.lastActive || d.registered) + '</div></td><td>' + (d.active ? '<span class="badge ok">Aktif</span>' : '<span class="badge ng">Dicabut</span>') + '</td><td><button class="btn sm" data-act="toggleDevice" data-arg="' + d.id + '">' + (d.active ? 'Cabut' : 'Aktifkan') + '</button></td></tr>';
-        }).join('') : '<tr><td colspan="4" class="muted">Belum ada perangkat terdaftar.</td></tr>') + '</tbody></table></div></div></div>';
+          return '<tr><td><strong>' + esc(d.id) + '</strong> ' + (isThis ? '<span class="badge info">Browser Ini</span>' : '') + '<div class="small muted">' + esc(d.type) + '</div></td>' +
+            '<td><code>' + esc(d.token || '-') + '</code></td>' +
+            '<td><strong>' + esc(d.owner) + '</strong></td>' +
+            '<td class="small muted">' + esc(d.lastActive || d.registered || '-') + '</td>' +
+            '<td>' + (d.active ? '<span class="badge ok">Aktif</span>' : '<span class="badge ng">Dicabut</span>') + '</td>' +
+            '<td style="text-align:right"><div class="row" style="gap:6px;justify-content:flex-end;flex-wrap:nowrap">' +
+              '<button class="btn sm" type="button" data-act="showDevPair" data-arg="' + esc(d.id) + '">🔗 Tautan Pairing</button>' +
+              '<button class="btn sm' + (d.active ? ' ng' : ' ok') + '" type="button" data-act="toggleDevice" data-arg="' + esc(d.id) + '">' + (d.active ? 'Cabut' : 'Aktifkan') + '</button>' +
+            '</div></td></tr>';
+        }).join('') : '<tr><td colspan="6"><div class="empty-state" style="padding:20px 12px"><div class="empty-icon">📱</div><h3>Belum Ada Perangkat Terdaftar</h3><p class="small muted" style="margin:0">Klik <strong>+ Daftarkan Perangkat Baru</strong> untuk membuat tautan pairing HP/PC karyawan.</p></div></td></tr>') +
+        '</tbody></table></div></div>';
     }
 
     if (tab === 'matrix') {
+      var allRoleKeys = Object.keys(D.ROLES);
+      var visibleRoles = mRole && D.ROLES[mRole] ? [mRole] : allRoleKeys;
       return tabsHtml + '<div class="card"><form id="matrixForm">' +
-        '<div class="row between mb">' +
-        '<div><h2>Matriks Hak Akses per Peran (Dapat Dikonfigurasi)</h2>' +
-        '<p class="small muted">Atur centang menu dan tingkat kewenangan aksi untuk tiap peran, lalu klik <strong>Simpan Perubahan Matriks</strong>.</p></div>' +
-        '<div class="row">' +
-        '<button class="btn primary sm" type="submit">Simpan Perubahan Matriks</button>' +
-        '<button class="btn sm" type="button" data-act="cancelMatrix">Batal</button>' +
-        '<button class="btn sm" type="button" data-act="resetMatrix">Kembalikan ke Standar PRD 17.3</button>' +
-        '</div></div>' +
+        '<div class="row between mb" style="gap:10px;flex-wrap:wrap">' +
+          '<div><h2 style="margin:0">Matriks Hak Akses per Peran</h2>' +
+          '<div class="small muted">Pilih peran tertentu di bawah agar lebih mudah dilihat tanpa geser layar, lalu klik <strong>Simpan Perubahan Matriks</strong>.</div></div>' +
+          '<div class="row" style="gap:6px;flex-wrap:wrap">' +
+            '<button class="btn primary sm" type="submit">✓ Simpan Perubahan Matriks</button>' +
+            '<button class="btn sm" type="button" data-act="cancelMatrix">Batal</button>' +
+            '<button class="btn sm" type="button" data-act="resetMatrix">↺ Standar PRD 17.3</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="sr-filter-pills mb">' +
+          '<button type="button" class="sr-pill' + (!mRole ? ' active' : '') + '" data-act="matrixRoleFilter" data-arg="">Semua Peran <span class="sr-pill-cnt">' + allRoleKeys.length + '</span></button>' +
+          allRoleKeys.map(function (rk) {
+            return '<button type="button" class="sr-pill' + (mRole === rk ? ' active' : '') + '" data-act="matrixRoleFilter" data-arg="' + esc(rk) + '">' + esc(D.ROLES[rk]) + '</button>';
+          }).join('') +
+        '</div>' +
         '<div id="matrixNotice" class="mb"></div>' +
-        '<div class="table-wrap"><table class="wide-table"><thead><tr><th>Menu / Layar</th>' +
-        Object.keys(D.ROLES).map(function (rk) { return '<th>' + esc(D.ROLES[rk]) + '</th>'; }).join('') +
+        '<div class="table-wrap matrix-scroll-wrap"><table class="matrix-table"><thead><tr><th class="sticky-col">Menu / Layar</th>' +
+        visibleRoles.map(function (rk) { return '<th>' + esc(D.ROLES[rk]) + '</th>'; }).join('') +
         '</tr></thead><tbody>' +
         state.menu.map(function (m) {
-          var roles = Object.keys(D.ROLES);
           var dispLabel = m.id === 'dashboard' ? 'Beranda · Panel Keputusan & Mutu' : m.label;
-          return '<tr><td><strong>' + esc(dispLabel) + '</strong> <span class="tag small">(' + m.ui + ')</span></td>' +
-            roles.map(function (r) {
+          return '<tr><td class="sticky-col"><strong>' + esc(dispLabel) + '</strong><div class="small muted">' + esc(m.ui) + '</div></td>' +
+            visibleRoles.map(function (r) {
               if (m.id === 'settings') {
                 return '<td>' + (r === 'admin' ? '<span class="badge ok">Khusus Admin</span>' : '<span class="badge">Terkunci</span>') + '</td>';
               }
@@ -4852,7 +5060,7 @@
               var curPerm = (m.perms && m.perms[r]) ? m.perms[r] : R.defaultPermFor(m.id, r);
               var permSelect = '';
               if (m.permOptions && m.permOptions.length) {
-                permSelect = '<div style="margin-top:4px"><select data-matrix-perm="' + m.id + '|' + r + '"' + (!hasAccess ? ' disabled' : '') + ' style="font-size:11px;padding:3px 6px;width:100%;max-width:145px">' +
+                permSelect = '<div style="margin-top:5px"><select data-matrix-perm="' + m.id + '|' + r + '"' + (!hasAccess ? ' disabled' : '') + ' class="matrix-perm-sel">' +
                   m.permOptions.map(function (opt) {
                     return '<option value="' + opt.value + '"' + (opt.value === curPerm ? ' selected' : '') + '>' + esc(opt.label) + '</option>';
                   }).join('') + '</select></div>';
@@ -4863,43 +5071,62 @@
             }).join('') + '</tr>';
         }).join('') +
         '</tbody></table></div>' +
-        '<div class="row between mt">' +
-        '<p class="small muted">Catatan: Menu "Pengguna & Pengaturan" dikunci khusus Admin demi keamanan sistem.</p>' +
-        '<button class="btn primary sm" type="submit">Simpan Perubahan Matriks</button>' +
+        '<div class="row between mt" style="gap:8px;flex-wrap:wrap">' +
+          '<span class="small muted">Catatan: Menu "Pengguna &amp; Pengaturan" dikunci khusus Admin demi keamanan sistem.</span>' +
+          '<button class="btn primary sm" type="submit">✓ Simpan Perubahan Matriks</button>' +
         '</div></form></div>';
     }
 
-    return tabsHtml + '<div class="card"><div class="row between mb"><h2>Parameter sistem & penyimpanan</h2>' +
-      '<button class="btn sm ng" type="button" data-act="resetAllData">Kosongkan Data Transaksi (Pertahankan Pengguna)</button></div>' +
-      '<form id="setForm" class="grid g4">' +
-      '<label class="field"><span>Masa simpan bukti (tahun)</span><input type="number" id="stRet" min="1" value="' + s.retentionYears + '"></label>' +
-      '<label class="field"><span>Eskalasi TAHAN (hari, D-06)</span><input type="number" id="stEsc" min="1" value="' + s.escalationDays + '"></label>' +
-      '<label class="field"><span>Toleransi jumlah (%, V-10)</span><input type="number" id="stTol" min="0" step="0.5" value="' + s.qtyTolerancePct + '"></label>' +
-      '<label class="field"><span>Sesi berakhir (menit)</span><input type="number" id="stSes" min="5" value="' + s.sessionMinutes + '"></label>' +
-      '<div style="grid-column:1/-1;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px">' +
-      '<div class="small" style="font-weight:700;margin-bottom:8px">🔍 Konfigurasi Mode Pemeriksaan QC Produksi (UI-11) — Aktifkan keduanya atau salah satu</div>' +
-      '<div class="grid g3" style="gap:10px">' +
-      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcScanner"' + (s.qcEnableScanner !== false ? ' checked' : '') + '><span>🔫 Aktifkan Barcode Scanner (USB / Bluetooth)</span></label>' +
-      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcCamera"' + (s.qcEnableCamera !== false ? ' checked' : '') + '><span>📷 Aktifkan Kamera (Live / Foto)</span></label>' +
-      '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcPhotoPass"' + (s.qcRequirePhotoPass === true ? ' checked' : '') + '><span>📸 Wajib foto kamera pada setiap PASS (NG selalu wajib foto)</span></label>' +
-      '</div></div>' +
-      '<div><button class="btn primary" type="submit">Simpan parameter</button></div></form>' +
-      '<div class="row between mt"><h3>Daftar Adapter Buyer & Jenis Label (M-11, M-12)</h3>' +
-      '<button class="btn primary sm" type="button" data-act="newAdapter">+ Tambah Buyer & Jenis Label</button></div>' +
-      '<p class="small muted mb">Pilihan pada daftar di bawah ini akan tampil pada dropdown <strong>Adapter buyer dan jenis label</strong> saat mendaftarkan PO baru atau mengunggah Excel/PDF.</p>' +
-      '<div class="table-wrap mb"><table class="wide-table"><thead><tr><th>No</th><th>Adapter (Buyer · Jenis Label)</th><th>Buyer</th><th>Jenis Label</th><th>Aksi</th></tr></thead><tbody>' +
-      ((s.adapters && s.adapters.length) ? s.adapters : D.SETTINGS.adapters).map(function (ad, idx) {
-        var parts = String(ad).split('·');
-        var byr = (parts[0] || '').trim();
-        var lbl = (parts.slice(1).join('·') || '').trim();
-        return '<tr><td>' + (idx + 1) + '</td><td><strong>' + esc(ad) + '</strong></td><td>' + esc(byr) + '</td><td>' + esc(lbl) + '</td>' +
-          '<td><button class="btn sm" type="button" data-act="delAdapter" data-arg="' + idx + '">Hapus</button></td></tr>';
-      }).join('') + '</tbody></table></div>' +
-      '<h3 class="mt">AQL per buyer (D-05)</h3><div class="table-wrap"><table class="wide-table"><thead><tr><th>Buyer</th><th>Tingkat inspeksi</th><th>AQL</th></tr></thead><tbody>' +
-      s.aql.map(function (a, i) {
-        return '<tr><td>' + esc(a.buyer) + '</td><td><select data-aql-level="' + i + '">' + ['General Inspection Level I', 'General Inspection Level II', 'General Inspection Level III'].map(function (l) { return '<option' + (l === a.level ? ' selected' : '') + '>' + l + '</option>'; }).join('') + '</select></td>' +
-          '<td><select data-aql-val="' + i + '">' + ['0.65', '1.0', '1.5', '2.5', '4.0'].map(function (v) { return '<option' + (v === a.aql ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select></td></tr>';
-      }).join('') + '</tbody></table></div><p class="small muted">Nilai ditetapkan QC bersama marketing.</p></div>';
+    var adaptersList = (s.adapters && s.adapters.length) ? s.adapters : D.SETTINGS.adapters;
+    return tabsHtml +
+      '<div class="card mb">' +
+        '<h2 style="margin:0 0 10px">Parameter Sistem &amp; Mode QC Produksi</h2>' +
+        '<form id="setForm" class="grid g4">' +
+        '<label class="field"><span>Masa simpan bukti (tahun)</span><input type="number" id="stRet" min="1" value="' + s.retentionYears + '"></label>' +
+        '<label class="field"><span>Eskalasi TAHAN (hari, D-06)</span><input type="number" id="stEsc" min="1" value="' + s.escalationDays + '"></label>' +
+        '<label class="field"><span>Toleransi jumlah (%, V-10)</span><input type="number" id="stTol" min="0" step="0.5" value="' + s.qtyTolerancePct + '"></label>' +
+        '<label class="field"><span>Sesi berakhir (menit)</span><input type="number" id="stSes" min="5" value="' + s.sessionMinutes + '"></label>' +
+        '<div style="grid-column:1/-1;background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:12px">' +
+          '<div class="small" style="font-weight:700;margin-bottom:8px">🔍 Konfigurasi Mode Pemeriksaan QC Produksi (UI-11)</div>' +
+          '<div class="grid g3" style="gap:10px">' +
+            '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcScanner"' + (s.qcEnableScanner !== false ? ' checked' : '') + '><span>🔫 Barcode Scanner (USB / Bluetooth)</span></label>' +
+            '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcCamera"' + (s.qcEnableCamera !== false ? ' checked' : '') + '><span>📷 Kamera (Live / Foto)</span></label>' +
+            '<label class="row small" style="gap:8px;cursor:pointer"><input type="checkbox" id="stQcPhotoPass"' + (s.qcRequirePhotoPass === true ? ' checked' : '') + '><span>📸 Wajib foto pada setiap PASS (NG selalu wajib)</span></label>' +
+          '</div>' +
+        '</div>' +
+        '<div style="grid-column:1/-1"><button class="btn primary" type="submit">✓ Simpan Parameter Sistem</button></div></form>' +
+      '</div>' +
+      '<div class="grid g2 mb">' +
+        '<div class="card">' +
+          '<div class="row between mb" style="gap:8px;flex-wrap:wrap"><h2 style="margin:0">Adapter Buyer &amp; Label (' + adaptersList.length + ')</h2>' +
+          '<button class="btn primary sm" type="button" data-act="newAdapter">+ Tambah Adapter</button></div>' +
+          '<p class="small muted mb">Pilihan dropdown saat mendaftarkan PO baru atau mengunggah Excel/PDF (M-11, M-12).</p>' +
+          '<div class="table-wrap" style="max-height:340px;overflow-y:auto"><table><thead><tr><th>Buyer</th><th>Jenis Label</th><th style="text-align:right">Aksi</th></tr></thead><tbody>' +
+          adaptersList.map(function (ad, idx) {
+            var parts = String(ad).split('·');
+            var byr = (parts[0] || '').trim();
+            var lbl = (parts.slice(1).join('·') || '').trim();
+            return '<tr><td><strong>' + esc(byr) + '</strong></td><td class="small">' + esc(lbl || ad) + '</td>' +
+              '<td style="text-align:right"><button class="btn sm" type="button" data-act="delAdapter" data-arg="' + idx + '">Hapus</button></td></tr>';
+          }).join('') + '</tbody></table></div>' +
+        '</div>' +
+        '<div class="card">' +
+          '<h2 style="margin:0 0 8px">Standar AQL per Buyer (D-05)</h2>' +
+          '<p class="small muted mb">Nilai ditetapkan QC bersama Marketing dan langsung tersimpan otomatis saat diubah.</p>' +
+          '<div class="table-wrap"><table><thead><tr><th>Buyer</th><th>Tingkat Inspeksi</th><th>AQL</th></tr></thead><tbody>' +
+          s.aql.map(function (a, i) {
+            return '<tr><td><strong>' + esc(a.buyer) + '</strong></td><td><select data-aql-level="' + i + '">' + ['General Inspection Level I', 'General Inspection Level II', 'General Inspection Level III'].map(function (l) { return '<option' + (l === a.level ? ' selected' : '') + '>' + l + '</option>'; }).join('') + '</select></td>' +
+              '<td><select data-aql-val="' + i + '" style="min-width:74px">' + ['0.65', '1.0', '1.5', '2.5', '4.0'].map(function (v) { return '<option' + (v === a.aql ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select></td></tr>';
+          }).join('') + '</tbody></table></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card" style="border-color:#fca5a5;background:#fef2f2">' +
+        '<div class="row between" style="gap:10px;flex-wrap:wrap">' +
+          '<div><h3 style="margin:0;color:#991b1b">⚠ Zona Berbahaya — Reset Data Transaksi</h3>' +
+          '<div class="small" style="color:#7f1d1d">Menghapus seluruh PO, Sample Request, Penerimaan, Produksi, dan Log Audit. Semua akun pengguna tetap dipertahankan.</div></div>' +
+          '<button class="btn sm ng" type="button" data-act="resetAllData">Kosongkan Data Transaksi</button>' +
+        '</div>' +
+      '</div>';
   }
 
   function showMatrixDraftNotice() {
@@ -4910,6 +5137,25 @@
   }
 
   function bindSettings() {
+    var uqEl = document.getElementById('usrSearchQ');
+    if (uqEl) {
+      uqEl.addEventListener('input', function () {
+        state.userFilter = state.userFilter || { q: '', role: '' };
+        state.userFilter.q = uqEl.value;
+        var pos = uqEl.selectionStart;
+        render();
+        var nx = document.getElementById('usrSearchQ');
+        if (nx) { nx.focus(); try { nx.setSelectionRange(pos, pos); } catch (e) {} }
+      });
+    }
+    var urEl = document.getElementById('usrFilterRole');
+    if (urEl) {
+      urEl.addEventListener('change', function () {
+        state.userFilter = state.userFilter || { q: '', role: '' };
+        state.userFilter.role = urEl.value;
+        render();
+      });
+    }
     var sf = document.getElementById('setForm');
     if (sf) sf.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -4940,6 +5186,12 @@
     app.querySelectorAll('[data-user-role]').forEach(function (el) {
       el.addEventListener('change', function () {
         var u = state.users.filter(function (x) { return x.username === el.getAttribute('data-user-role'); })[0];
+        if (!u) return;
+        if (state.user && u.username === state.user.username) {
+          toast('Peran akun Anda sendiri tidak dapat diubah agar tidak terkunci keluar.');
+          render();
+          return;
+        }
         u.role = el.value;
         logAudit('Mengubah peran menjadi ' + D.ROLES[el.value], u.username);
         toast('Peran ' + u.name + ' diubah');
@@ -4969,6 +5221,7 @@
     if (mf) {
       mf.addEventListener('submit', function (e) {
         e.preventDefault();
+        var activeRoleFilter = state.matrixRoleFilter && D.ROLES[state.matrixRoleFilter] ? state.matrixRoleFilter : '';
         var checkedMap = {};
         app.querySelectorAll('[data-matrix-menu]:checked').forEach(function (c) {
           var mid = c.getAttribute('data-matrix-menu');
@@ -4989,6 +5242,14 @@
             m.roles = ['admin'];
           } else if (m.id === 'home') {
             m.roles = Object.keys(D.ROLES);
+          } else if (activeRoleFilter) {
+            // Hanya perbarui peran yang sedang difilter agar peran lain tetap utuh
+            var others = (m.roles || []).filter(function (r) { return r !== activeRoleFilter; });
+            var isChecked = (checkedMap[m.id] || []).indexOf(activeRoleFilter) !== -1;
+            m.roles = isChecked ? others.concat([activeRoleFilter]) : others;
+            if (permMap[m.id]) {
+              m.perms = Object.assign({}, m.perms || {}, permMap[m.id]);
+            }
           } else {
             m.roles = checkedMap[m.id] || [];
             if (permMap[m.id]) {
@@ -7113,6 +7374,11 @@
       state.srFilter.status = st || '';
       render();
     },
+    srClearSearch: function () {
+      state.srFilter = state.srFilter || { q: '', status: '' };
+      state.srFilter.q = '';
+      render();
+    },
     srRelease: srRelease,
     srReceive: srReceive,
     srAdvance: function (a) {
@@ -7401,6 +7667,11 @@
       go('po');
     },
     openPlModal: openPlModal,
+    openScanForPo: function (poNumber) {
+      if (!poNumber || !findPo(poNumber)) return;
+      newScanSession(poNumber);
+      go('scan');
+    },
     poActivate: poActivate,
     poActivateJob: poActivateJob,
     addUser: function () {
@@ -7431,6 +7702,12 @@
       });
     },
     settingsTab: function (t) { state.settingsTab = t || 'users'; render(); },
+    matrixRoleFilter: function (r) { state.matrixRoleFilter = r || ''; render(); },
+    showDevPair: function (id) {
+      var d = state.devices.filter(function (x) { return x.id === id; })[0];
+      if (!d) return;
+      showPairingSuccessModal(d.id, d.token, d.owner);
+    },
     reportTab: function (t) { state.reportTab = t || 'receipts'; render(); },
     resetReportFilter: function () {
       var f = ensureReportFilter();
