@@ -531,4 +531,114 @@ test('Target Jahit & Packing Ekspor (UI-10): Auto-seed target, update Marketing,
   const afterDelCtn = store.deleteExportCarton({ cartonId: ctn2.id, byUser: 'Bagian Produksi' });
   assert.equal(afterDelCtn.ok, true);
   assert.equal(afterDelCtn.state.exportCartons.filter((c) => c.prodId === started.id).length, 1);
+
+  // 7. Order produksi yang sudah Tutup / Ekspor menolak output, karton, & target baru
+  assert.equal(store.updateProductionStatus({ prodId: started.id, status: 'Tutup / Ekspor', byUser: 'Tiya' }).ok, true);
+  assert.equal(store.recordProductionOutput({ prodId: started.id, stage: 'SEWING', color: 'BLACK', size: 'S', qtyGood: 10 }).ok, false);
+  assert.equal(store.recordExportCarton({ prodId: started.id, cartonNo: 'CTN-999', cartonCount: 1, items: [{ color: 'BLACK', size: 'S', qtyPerCarton: 10 }] }).ok, false);
+});
+
+test('Keamanan API & Integritas Sesi: 401 tanpa login, bootstrap aman, sesi kedaluwarsa, RBAC Siap Ekspor, & anti-spoofing', async (t) => {
+  const { createApiHandler } = require('../backend/api.js');
+  const { EventEmitter } = require('node:events');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-api-test-'));
+  const dbPath = path.join(tmpDir, 'api.db');
+  const api = createApiHandler(dbPath);
+  t.after(() => {
+    try { api.store.db.close(); } catch (e) {}
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+  });
+
+  function callApi(method, urlPath, body, headers) {
+    return new Promise((resolve) => {
+      const req = new EventEmitter();
+      req.method = method;
+      req.url = urlPath;
+      req.headers = headers || {};
+      req.destroy = () => {};
+      const res = {
+        statusCode: 200,
+        headers: {},
+        body: '',
+        writeHead(st, h) { this.statusCode = st; this.headers = h || {}; },
+        end(chunk) {
+          this.body = chunk || '';
+          let json = null;
+          try { json = JSON.parse(this.body); } catch (e) {}
+          resolve({ status: this.statusCode, json, body: this.body });
+        }
+      };
+      api.handleApi(req, res, urlPath.split('?')[0]);
+      setImmediate(() => {
+        if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+        req.emit('end');
+      });
+    });
+  }
+
+  // 1. Tanpa sesi token -> POST /api/reset dan mutasi lain ditolak 401
+  const unauthReset = await callApi('POST', '/api/reset', {});
+  assert.equal(unauthReset.status, 401);
+  const unauthSync = await callApi('POST', '/api/state/sync', { pos: [] });
+  assert.equal(unauthSync.status, 401);
+
+  // 2. GET /api/bootstrap tanpa sesi tidak membocorkan users/pos/srs/audit
+  const anonBoot = await callApi('GET', '/api/bootstrap');
+  assert.equal(anonBoot.status, 200);
+  assert.equal(anonBoot.json.user, null);
+  assert.equal(anonBoot.json.users, undefined);
+  assert.equal(anonBoot.json.pos, undefined);
+
+  // 3. Login sebagai Admin & buat user QC + Job + Order Produksi + Karton
+  const adminLogin = await callApi('POST', '/api/auth/login', { username: 'damzaja', password: 'kaleng232432' });
+  assert.equal(adminLogin.status, 200);
+  const adminTok = adminLogin.json.sessionToken;
+
+  api.store.syncFromClient({
+    users: [
+      { username: 'qc1', name: 'Petugas QC Satu', role: 'qc', password: 'secret', disabled: false }
+    ],
+    jobs: [{ jobCode: '2615-SEC', buyer: 'Joe Fresh', style: 'S7SEC', season: 'Q2', buyerPos: ['PO-S1'], bomRequired: [] }],
+    pos: [{
+      poNumber: '1K-SEC-1', vpoNumber: '1K-SEC-1', jobCode: '2615-SEC', buyer: 'Joe Fresh', supplier: 'r-pac',
+      style: 'S7SEC', color: 'BLACK', labelType: 'Price Ticket RFID', market: 'CA', activeRevision: 'R1',
+      items: [{ size: 'M', color: 'BLACK', upc: '888582618659', qty: 100 }],
+      revisions: [{ rev: 'R1', date: '2026-12-01', status: 'Aktif', by: 'Admin' }]
+    }],
+    receipts: [{ id: 'RCV-SEC-1', poNumber: '1K-SEC-1', supplier: 'r-pac', style: 'S7SEC', date: '2026-12-03', decision: 'TERIMA', officer: 'Gudang', samples: 20, failed: 0 }]
+  }, adminTok);
+
+  const qcLogin = await callApi('POST', '/api/auth/login', { username: 'qc1', password: 'secret' });
+  assert.equal(qcLogin.status, 200);
+  const qcTok = qcLogin.json.sessionToken;
+
+  // 4. QC tidak boleh reset DB (403) dan tidak boleh set karton ke Siap Ekspor (403), tapi boleh set QC Lulus (200)
+  const qcReset = await callApi('POST', '/api/reset', {}, { 'x-session-token': qcTok });
+  assert.equal(qcReset.status, 403);
+
+  const startRes = await callApi('POST', '/api/production/start', { jobCode: '2615-SEC', overrideNote: 'Test' }, { 'x-session-token': adminTok });
+  assert.equal(startRes.status, 200);
+  const ctnRes = await callApi('POST', '/api/production/carton', {
+    prodId: startRes.json.id, cartonNo: 'CTN-001', cartonCount: 1, packingType: 'SOLID',
+    items: [{ color: 'BLACK', size: 'M', qtyPerCarton: 24 }], byUser: 'NAMA PALSU'
+  }, { 'x-session-token': qcTok });
+  assert.equal(ctnRes.status, 200);
+  // Anti-spoofing: packedBy harus nama asli sesi QC, bukan "NAMA PALSU"
+  assert.equal(ctnRes.json.state.exportCartons[0].packedBy, 'Petugas QC Satu');
+
+  const qcToExport = await callApi('POST', '/api/production/carton/status', { cartonId: ctnRes.json.id, status: 'Siap Ekspor' }, { 'x-session-token': qcTok });
+  assert.equal(qcToExport.status, 403);
+  const qcToPass = await callApi('POST', '/api/production/carton/status', { cartonId: ctnRes.json.id, status: 'QC Lulus' }, { 'x-session-token': qcTok });
+  assert.equal(qcToPass.status, 200);
+
+  // 5. Proteksi receipts basi: tab lama tidak bisa mengembalikan TERIMA ke MENUNGGU MARKETING
+  api.store.syncFromClient({
+    receipts: [{ id: 'RCV-SEC-1', poNumber: '1K-SEC-1', supplier: 'r-pac', style: 'S7SEC', date: '2026-12-03', decision: 'MENUNGGU MARKETING', officer: 'Gudang', samples: 20, failed: 0 }]
+  }, qcTok);
+  assert.equal(api.store.getStateSnapshot().receipts.find((r) => r.id === 'RCV-SEC-1').decision, 'TERIMA');
+
+  // 6. Sesi kedaluwarsa ditolak oleh getSessionUser -> 401
+  api.store.db.prepare('UPDATE sessions SET last_active = ? WHERE token = ?').run(Date.now() - 120 * 60000, qcTok);
+  const expiredCall = await callApi('POST', '/api/qc/scan', { prodId: startRes.json.id, result: 'PASS' }, { 'x-session-token': qcTok });
+  assert.equal(expiredCall.status, 401);
 });

@@ -231,7 +231,9 @@ test('End-to-End Backend API & SQLite: Upload Job + VPO Carter\'s dengan konfirm
   assert.equal(createdPo.jobCode, '2615-1018');
   assert.equal(createdPo.claimWindowDays, 7);
 
-  // 2. Upload Packing List via HTTP route POST /api/packing-list/upload
+  // 2. Upload Packing List via HTTP route POST /api/packing-list/upload (dengan sesi login valid)
+  const adminSess = api.store.loginUser({ username: 'damzaja', password: 'kaleng232432', deviceToken: '' });
+  assert.equal(adminSess.ok, true);
   const plZip = fs.readFileSync(docPath('docref/JOE FRESH Q1 2027 From October, Nov & Dec 2026/2615-1031/Packing List/PACKING LSIT -Price Ticket.zip'));
 
   async function postPl(poNumber, dnNumber) {
@@ -247,7 +249,7 @@ test('End-to-End Backend API & SQLite: Upload Job + VPO Carter\'s dengan konfirm
     }))]);
     req.method = 'POST';
     req.url = '/api/packing-list/upload';
-    req.headers = { 'content-type': 'application/json' };
+    req.headers = { 'content-type': 'application/json', 'x-session-token': adminSess.sessionToken };
     const resMock = {
       writeHead(s) { status = s; },
       end(body) { json = JSON.parse(String(body || '{}')); }

@@ -29,8 +29,14 @@ var TYPES = {
 };
 
 var server = http.createServer(function (req, res) {
-  var parts = req.url.split('?');
-  var urlPath = decodeURIComponent(parts[0]);
+  var parts = (req.url || '/').split('?');
+  var urlPath;
+  try {
+    urlPath = decodeURIComponent(parts[0]);
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Permintaan URL tidak valid (400 Bad Request).');
+  }
   var query = parts[1] ? '?' + parts[1] : '';
 
   if (urlPath.indexOf('/api/') === 0) {
@@ -75,18 +81,43 @@ var server = http.createServer(function (req, res) {
 
   if (urlPath.endsWith('/')) urlPath += 'index.html';
 
-  // Blokir akses HTTP langsung ke file database SQLite (.db / -wal / -shm) dan folder backup
+  // Blokir akses HTTP langsung ke file database SQLite (.db / -wal / -shm), folder backup, dan file sensitif
   if (/^\/storage\/(backups(\/|$)|[^/]*\.db(-wal|-shm)?$)/i.test(urlPath) || /\.(db|db-wal|db-shm|sqlite)$/i.test(urlPath)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Akses langsung ke berkas database ditolak (403 Forbidden).');
   }
 
-  // Tentukan apakah file berada di folder root (/docs, /storage, /PRD) atau di dalam frontend/
-  var isRootAsset = urlPath.indexOf('/docs/') === 0 || urlPath.indexOf('/storage/') === 0 || urlPath.indexOf('/PRD') === 0 || urlPath.indexOf('/frontend/') === 0;
-  var baseDir = isRootAsset ? ROOT : FRONTEND_DIR;
-  var file = path.normalize(path.join(baseDir, urlPath));
+  // Validasi ketat direktori yang diizinkan (cegah path traversal ke backend/, serve.js, dll.)
+  var allowedRootDirs = [
+    { prefix: '/docs/', dir: path.join(ROOT, 'docs') },
+    { prefix: '/storage/evidence/', dir: path.join(ROOT, 'storage', 'evidence') },
+    { prefix: '/storage/shipments/', dir: path.join(ROOT, 'storage', 'shipments') },
+    { prefix: '/storage/samples/', dir: path.join(ROOT, 'storage', 'samples') },
+    { prefix: '/frontend/', dir: FRONTEND_DIR }
+  ];
+  var matchedRoot = null;
+  for (var ai = 0; ai < allowedRootDirs.length; ai++) {
+    if (urlPath.indexOf(allowedRootDirs[ai].prefix) === 0) {
+      matchedRoot = allowedRootDirs[ai];
+      break;
+    }
+  }
 
-  if (file.indexOf(ROOT) !== 0) { res.writeHead(403); return res.end('Forbidden'); }
+  var file;
+  var allowedBase;
+  if (matchedRoot) {
+    file = path.resolve(ROOT, urlPath.replace(/^\/+/, ''));
+    allowedBase = path.resolve(matchedRoot.dir);
+  } else {
+    file = path.resolve(FRONTEND_DIR, urlPath.replace(/^\/+/, ''));
+    allowedBase = path.resolve(FRONTEND_DIR);
+  }
+
+  var isInsideBase = file === allowedBase || file.indexOf(allowedBase + path.sep) === 0;
+  if (!isInsideBase) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Forbidden');
+  }
   fs.readFile(file, function (err, data) {
     if (err) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Tidak ditemukan: ' + urlPath); }
     var ext = path.extname(file).toLowerCase();

@@ -52,12 +52,26 @@ function createApiHandler(customDbPath) {
     });
   }
 
+  function requireSession(res, sessionToken, deviceToken) {
+    const caller = store.getSessionUser(sessionToken, deviceToken);
+    if (!caller) {
+      sendJson(res, 401, { ok: false, error: 'Sesi tidak valid atau telah berakhir. Silakan masuk kembali.' });
+      return null;
+    }
+    return caller;
+  }
+
   async function handleApi(req, res, urlPath) {
     const sessionToken = req.headers['x-session-token'] || '';
     const deviceToken = req.headers['x-device-token'] || '';
 
     try {
       if (req.method === 'GET' && urlPath === '/api/events') {
+        const parsedUrl = new URL(req.url || '/api/events', 'http://localhost');
+        const sseToken = sessionToken || parsedUrl.searchParams.get('token') || '';
+        const sseDev = deviceToken || parsedUrl.searchParams.get('dev') || '';
+        const caller = requireSession(res, sseToken, sseDev);
+        if (!caller) return;
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -78,6 +92,19 @@ function createApiHandler(customDbPath) {
 
       if (req.method === 'GET' && urlPath === '/api/bootstrap') {
         const snap = store.getStateSnapshot(sessionToken, deviceToken);
+        if (!snap.user) {
+          const matchedDev = deviceToken
+            ? (snap.devices || []).filter((d) => d.token === deviceToken)
+            : [];
+          return sendJson(res, 200, {
+            ok: true,
+            backendOnline: true,
+            engine: 'SQLite WAL (storage/labelcheck.db)',
+            user: null,
+            devices: matchedDev,
+            settings: { sessionMinutes: (snap.settings && snap.settings.sessionMinutes) || 30 }
+          });
+        }
         return sendJson(res, 200, Object.assign({ ok: true, backendOnline: true, engine: 'SQLite WAL (storage/labelcheck.db)' }, snap));
       }
 
@@ -101,271 +128,329 @@ function createApiHandler(customDbPath) {
 
       if (req.method === 'POST' && urlPath === '/api/auth/logout') {
         const body = await readJsonBody(req);
-        store.logoutSession(sessionToken || body.sessionToken, body.userName);
+        const tok = sessionToken || body.sessionToken || '';
+        const caller = tok ? store.getSessionUser(tok, deviceToken) : null;
+        store.logoutSession(tok, (caller && caller.name) || body.userName || '');
         return sendJson(res, 200, { ok: true });
       }
 
+      // Seluruh endpoint di bawah ini WAJIB memiliki sesi login valid (anti bypass 401)
+      const caller = requireSession(res, sessionToken, deviceToken);
+      if (!caller) return;
+      const actorName = caller.name;
+
       if (req.method === 'POST' && urlPath === '/api/state/sync') {
         const body = await readJsonBody(req);
-        store.syncFromClient(body, sessionToken);
+        store.syncFromClient(body, sessionToken, deviceToken);
         return sendJson(res, 200, { ok: true });
       }
 
       if (req.method === 'POST' && urlPath === '/api/po/upload') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'po', 'upload') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mengunggah PO / Layout.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.processPoUpload(body);
+        const result = store.processPoUpload(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/packing-list/upload') {
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'po', 'upload')
+          || R.canPerformAction(snap.menu, caller.role, 'scan', 'act')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mengunggah Packing List / Surat Jalan.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.processPackingListUpload(body);
+        const result = store.processPackingListUpload(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/scan/evidence') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'scan', 'act') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mengunggah bukti scan penerimaan.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.saveEvidencePhoto(body);
+        const result = store.saveEvidencePhoto(Object.assign({}, body, { userName: actorName }));
         return sendJson(res, 200, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/shipment') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'marketing') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mencatat pengiriman RWBILL.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.saveSrShipment(body);
+        const result = store.saveSrShipment(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/ref-doc') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'marketing') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang melampirkan dokumen acuan SR.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.saveSrRefDoc(body);
+        const result = store.saveSrRefDoc(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/buyer-feedback') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'marketing') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mencatat respon buyer.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.saveSrBuyerFeedback(body);
+        const result = store.saveSrBuyerFeedback(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/doc-delete') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'marketing') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang menghapus lampiran SR.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.deleteSrDoc(body);
+        const result = store.deleteSrDoc(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/piece-check') {
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'final', 'act')
+          || R.canPerformAction(snap.menu, caller.role, 'sr', 'sample')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin melakukan pemeriksaan akhir sample.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.saveSrPieceCheck(body);
+        const result = store.saveSrPieceCheck(Object.assign({}, body, { inspectorName: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/piece-reset') {
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'final', 'act')
+          || R.canPerformAction(snap.menu, caller.role, 'sr', 'sample')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mereset pemeriksaan potongan sample.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.clearSrPieceChecks(body);
+        const result = store.clearSrPieceChecks(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/final-pass') {
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'final', 'act')
+          || R.canPerformAction(snap.menu, caller.role, 'sr', 'sample')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menyelesaikan pemeriksaan akhir sample.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.completeSrFinalCheck(body);
+        const result = store.completeSrFinalCheck(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/replacement/create') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'sample') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Sample atau Admin yang dapat mengajukan penggantian label sample.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.createSrReplacement(body);
+        const result = store.createSrReplacement(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/replacement/issue') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'release') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Petugas Gudang atau Admin yang dapat mengeluarkan label pengganti.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.issueSrReplacement(body);
+        const result = store.issueSrReplacement(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/replacement/receive') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'sample') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Sample atau Admin yang dapat mengonfirmasi penerimaan label pengganti.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.receiveSrReplacement(body);
+        const result = store.receiveSrReplacement(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/sr/replacement/reject') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'sr', 'release') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Petugas Gudang atau Admin yang dapat menolak penggantian label.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.rejectSrReplacement(body);
+        const result = store.rejectSrReplacement(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/warehouse/scan') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'scan', 'act') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin melakukan scan penerimaan gudang.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.recordWarehouseScan(body);
+        const result = store.recordWarehouseScan(Object.assign({}, body, { officerName: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/warehouse/scan-clear') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'scan', 'act') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mereset sesi scan penerimaan.' });
+        }
         const body = await readJsonBody(req);
-        const result = store.clearWarehouseScans(body);
+        const result = store.clearWarehouseScans(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/start') {
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengaktifkan order produksi massal.' });
+        }
         const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
         const result = store.startProductionOrder(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Marketing',
-          byRole: (caller && caller.role) || body.byRole || ''
+          byUser: actorName,
+          byRole: caller.role
         }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/status') {
-        const body = await readJsonBody(req);
-        if (sessionToken) {
-          const caller = store.getSessionUser(sessionToken);
-          const snap = store.getStateSnapshot();
-          if (caller && !R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengubah status order produksi.' });
-          }
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengubah status order produksi.' });
         }
-        const result = store.updateProductionStatus(body);
+        const body = await readJsonBody(req);
+        const result = store.updateProductionStatus(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/targets') {
-        const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          if (!R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengatur Target Baju & Rencana Packing Ekspor.' });
-          }
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'production', 'manage') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang mengatur Target Baju & Rencana Packing Ekspor.' });
         }
-        const result = store.saveProductionTargets(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Marketing'
-        }));
+        const body = await readJsonBody(req);
+        const result = store.saveProductionTargets(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/output') {
-        const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
-            || caller.role === 'admin';
-          if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Produksi, Marketing, atau Admin yang dapat mencatat output jahit/cutting.' });
-          }
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Produksi, Marketing, atau Admin yang dapat mencatat output jahit/cutting.' });
         }
-        const result = store.recordProductionOutput(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Produksi'
-        }));
+        const body = await readJsonBody(req);
+        const result = store.recordProductionOutput(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/output/delete') {
-        const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
-            || caller.role === 'admin';
-          if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus catatan output produksi.' });
-          }
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus catatan output produksi.' });
         }
-        const result = store.deleteProductionOutput(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Produksi'
-        }));
+        const body = await readJsonBody(req);
+        const result = store.deleteProductionOutput(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/carton') {
-        const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
-            || R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
-            || caller.role === 'admin';
-          if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Packing, Produksi, QC, Marketing, atau Admin yang dapat mencatat karton packing ekspor.' });
-          }
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+          || R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Bagian Packing, Produksi, QC, Marketing, atau Admin yang dapat mencatat karton packing ekspor.' });
         }
-        const result = store.recordExportCarton(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Packing'
-        }));
+        const body = await readJsonBody(req);
+        const result = store.recordExportCarton(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/carton/status') {
         const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'qc', 'act')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
-            || caller.role === 'admin';
-          if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Petugas QC, Marketing, atau Admin yang dapat memverifikasi status karton ekspor.' });
-          }
+        const snap = store.getStateSnapshot();
+        const isManage = R.canPerformAction(snap.menu, caller.role, 'production', 'manage') || caller.role === 'admin';
+        const isQc = R.canPerformAction(snap.menu, caller.role, 'qc', 'act');
+        if (body.status === 'Siap Ekspor' && !isManage) {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Marketing atau Admin yang berwenang menetapkan karton menjadi Siap Ekspor.' });
         }
-        const result = store.updateExportCartonStatus(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'QC'
-        }));
+        if (!isQc && !isManage) {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Petugas QC, Marketing, atau Admin yang dapat memverifikasi status karton ekspor.' });
+        }
+        const result = store.updateExportCartonStatus(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/carton/delete') {
-        const body = await readJsonBody(req);
-        const caller = sessionToken ? store.getSessionUser(sessionToken) : null;
-        if (caller) {
-          const snap = store.getStateSnapshot();
-          const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
-            || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
-            || caller.role === 'admin';
-          if (!okRole) {
-            return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus data karton ekspor.' });
-          }
+        const snap = store.getStateSnapshot();
+        const okRole = R.canPerformAction(snap.menu, caller.role, 'production', 'packing')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'line')
+          || R.canPerformAction(snap.menu, caller.role, 'production', 'manage')
+          || caller.role === 'admin';
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin menghapus data karton ekspor.' });
         }
-        const result = store.deleteExportCarton(Object.assign({}, body, {
-          byUser: body.byUser || (caller && caller.name) || 'Packing'
-        }));
+        const body = await readJsonBody(req);
+        const result = store.deleteExportCarton(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/production/issue') {
         const body = await readJsonBody(req);
-        const result = store.recordLabelIssuance(body);
+        const snap = store.getStateSnapshot();
+        const iType = body.issueType || 'BULK_ISSUE';
+        const isBulk = iType === 'BULK_ISSUE';
+        const okRole = isBulk
+          ? (R.canPerformAction(snap.menu, caller.role, 'production', 'issue') || R.canPerformAction(snap.menu, caller.role, 'production', 'manage') || caller.role === 'admin')
+          : (R.canPerformAction(snap.menu, caller.role, 'production', 'line') || R.canPerformAction(snap.menu, caller.role, 'production', 'packing') || R.canPerformAction(snap.menu, caller.role, 'production', 'issue') || R.canPerformAction(snap.menu, caller.role, 'production', 'manage') || caller.role === 'admin');
+        if (!okRole) {
+          return sendJson(res, 403, { ok: false, error: 'Anda tidak memiliki izin mencatat transaksi label produksi ini.' });
+        }
+        const result = store.recordLabelIssuance(Object.assign({}, body, { byUser: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/qc/scan') {
-        const body = await readJsonBody(req);
-        if (sessionToken) {
-          const caller = store.getSessionUser(sessionToken);
-          const snap = store.getStateSnapshot();
-          if (caller && !R.canPerformAction(snap.menu, caller.role, 'qc', 'act')) {
-            return sendJson(res, 403, { ok: false, error: 'Peran Anda hanya memiliki izin Lihat Saja pada Monitoring QC.' });
-          }
+        const snap = store.getStateSnapshot();
+        if (!R.canPerformAction(snap.menu, caller.role, 'qc', 'act') && caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Peran Anda hanya memiliki izin Lihat Saja pada Monitoring QC.' });
         }
-        const result = store.recordQcScan(body);
+        const body = await readJsonBody(req);
+        const result = store.recordQcScan(Object.assign({}, body, { operatorName: actorName }));
         return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (req.method === 'POST' && urlPath === '/api/reset') {
-        if (sessionToken) {
-          const caller = store.getSessionUser(sessionToken);
-          if (!caller || caller.role !== 'admin') {
-            return sendJson(res, 403, { ok: false, error: 'Hanya Administrator yang memiliki izin mengosongkan data transaksi.' });
-          }
+        if (caller.role !== 'admin') {
+          return sendJson(res, 403, { ok: false, error: 'Hanya Administrator yang memiliki izin mengosongkan data transaksi.' });
         }
         store.resetToDemo();
-        const snap = store.getStateSnapshot('', deviceToken);
+        const snap = store.getStateSnapshot(sessionToken, deviceToken);
         return sendJson(res, 200, { ok: true, state: snap });
       }
 

@@ -900,7 +900,13 @@ function createDbInstance(customDbPath, opts) {
       }));
 
     const productionOutputs = db
-      .prepare('SELECT * FROM production_outputs ORDER BY rowid DESC LIMIT 1000')
+      .prepare(`
+        SELECT * FROM production_outputs
+        WHERE prod_id IN (SELECT id FROM production_orders WHERE status != 'Tutup / Ekspor')
+        UNION
+        SELECT * FROM (SELECT * FROM production_outputs ORDER BY rowid DESC LIMIT 1000)
+        ORDER BY created_at DESC, id DESC
+      `)
       .all()
       .map((o) => ({
         id: o.id,
@@ -919,7 +925,13 @@ function createDbInstance(customDbPath, opts) {
       }));
 
     const exportCartons = db
-      .prepare('SELECT * FROM export_cartons ORDER BY rowid DESC LIMIT 1000')
+      .prepare(`
+        SELECT * FROM export_cartons
+        WHERE prod_id IN (SELECT id FROM production_orders WHERE status != 'Tutup / Ekspor')
+        UNION
+        SELECT * FROM (SELECT * FROM export_cartons ORDER BY rowid DESC LIMIT 1000)
+        ORDER BY created_at DESC, id DESC
+      `)
       .all()
       .map((c) => ({
         id: c.id,
@@ -941,7 +953,13 @@ function createDbInstance(customDbPath, opts) {
       }));
 
     const labelIssuances = db
-      .prepare('SELECT * FROM label_issuances ORDER BY rowid DESC LIMIT 500')
+      .prepare(`
+        SELECT * FROM label_issuances
+        WHERE prod_id IN (SELECT id FROM production_orders WHERE status != 'Tutup / Ekspor')
+        UNION
+        SELECT * FROM (SELECT * FROM label_issuances ORDER BY rowid DESC LIMIT 500)
+        ORDER BY created_at DESC, id DESC
+      `)
       .all()
       .map((li) => ({
         id: li.id,
@@ -1104,20 +1122,36 @@ function createDbInstance(customDbPath, opts) {
     if (userName) logAudit(userName, 'Logout (Server)', userName);
   }
 
-  function getSessionUser(sessionToken) {
+  function getSessionUser(sessionToken, deviceToken) {
     if (!sessionToken) return null;
     const sRow = db.prepare('SELECT * FROM sessions WHERE token = ?').get(sessionToken);
     if (!sRow) return null;
+    const setRow = db.prepare('SELECT value_json FROM settings WHERE key = ?').get('main');
+    const settings = Object.assign({}, D.SETTINGS, setRow ? JSON.parse(setRow.value_json) : {});
+    const maxIdleMin = Math.max(5, Number(settings.sessionMinutes) || 30);
+    const idleMin = (Date.now() - Number(sRow.last_active || 0)) / 60000;
+    if (idleMin >= maxIdleMin) {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(sessionToken);
+      return null;
+    }
     const uRow = db.prepare('SELECT username, name, role, disabled FROM users WHERE username = ?').get(sRow.username);
     if (!uRow || uRow.disabled) return null;
+    const devices = db
+      .prepare('SELECT id, token, owner, type, registered, last_active AS lastActive, active FROM devices')
+      .all()
+      .map((d) => Object.assign({}, d, { active: !!d.active }));
+    const devCheck = R.checkDeviceAccess(devices, deviceToken || sRow.device_token, uRow.role);
+    if (!devCheck.allowed) return null;
+    db.prepare('UPDATE sessions SET last_active = ? WHERE token = ?').run(Date.now(), sessionToken);
     return { username: uRow.username, name: uRow.name, role: uRow.role, disabled: false };
   }
 
-  function syncFromClient(payload, sessionToken) {
+  function syncFromClient(payload, sessionToken, deviceToken) {
     if (!payload || typeof payload !== 'object') return;
-    const caller = sessionToken ? getSessionUser(sessionToken) : null;
+    const caller = sessionToken ? getSessionUser(sessionToken, deviceToken) : null;
     const isAdminOrInternal = !sessionToken || (caller && caller.role === 'admin');
     const canManagePo = !sessionToken || !caller || ['admin', 'marketing', 'purchasing'].includes(caller.role);
+    const canManageReceipts = !sessionToken || !caller || ['admin', 'gudang', 'sample', 'marketing', 'qc'].includes(caller.role);
 
     db.exec('BEGIN');
     try {
@@ -1370,7 +1404,9 @@ function createDbInstance(customDbPath, opts) {
         });
       }
 
-      if (Array.isArray(payload.receipts) && payload.receipts.length) {
+      if (canManageReceipts && Array.isArray(payload.receipts) && payload.receipts.length) {
+        const existingRcvs = {};
+        db.prepare('SELECT * FROM receipts').all().forEach((row) => { existingRcvs[row.id] = row; });
         const insRcv = db.prepare(
           `INSERT OR REPLACE INTO receipts
            (id, sort_order, po_number, supplier, style, date, decision, officer, samples, failed, revision, held_since, proposal, note)
@@ -1378,6 +1414,11 @@ function createDbInstance(customDbPath, opts) {
         );
         payload.receipts.forEach((r, idx) => {
           if (!r || !r.id) return;
+          const prev = existingRcvs[r.id] || null;
+          // Jangan biarkan tab Gudang basi mengembalikan keputusan final Marketing (TERIMA/TOLAK/TAHAN) ke MENUNGGU MARKETING
+          const prevFinalized = prev && ['TERIMA', 'TOLAK', 'TAHAN'].includes(prev.decision);
+          const incomingPending = r.decision === 'MENUNGGU MARKETING';
+          const keepServerDecision = prevFinalized && incomingPending;
           insRcv.run(
             r.id,
             idx,
@@ -1385,14 +1426,14 @@ function createDbInstance(customDbPath, opts) {
             r.supplier,
             r.style,
             r.date,
-            r.decision,
+            keepServerDecision ? prev.decision : r.decision,
             r.officer,
             r.samples,
             r.failed,
             r.revision || 'R1',
-            r.heldSince || null,
-            r.proposal || null,
-            r.note || null
+            keepServerDecision ? prev.held_since : (r.heldSince || null),
+            r.proposal || (prev ? prev.proposal : null),
+            keepServerDecision ? (prev.note || r.note || null) : (r.note || null)
           );
         });
       }
@@ -1877,7 +1918,7 @@ function createDbInstance(customDbPath, opts) {
         at: nowStr(),
         note: 'RWBILL/AWB ' + cleanAwb + ' · total ' + savedDocs.length + ' dokumen'
       });
-      db.prepare('UPDATE sample_requests SET shipment_json = ?, history_json = ? WHERE id = ?')
+      db.prepare('UPDATE sample_requests SET shipment_json = ?, history_json = ?, version = version + 1 WHERE id = ?')
         .run(JSON.stringify(shipment), JSON.stringify(history), cleanId);
       logAudit(byUser || 'Marketing', 'Menambahkan dokumen pengiriman (RWBILL ' + cleanAwb + ')', cleanId);
     } else {
@@ -1889,12 +1930,13 @@ function createDbInstance(customDbPath, opts) {
       });
       db.prepare(
         `UPDATE sample_requests
-         SET decision = 'LULUS', decision_note = ?, status = 'Terkirim', held_since = NULL, shipment_json = ?, history_json = ?
+         SET decision = 'LULUS', decision_note = ?, status = 'Terkirim', held_since = NULL, shipment_json = ?, history_json = ?, version = version + 1
          WHERE id = ?`
       ).run(cleanNote || ('RWBILL/AWB ' + cleanAwb + ' (' + cleanCourier + ')'), JSON.stringify(shipment), JSON.stringify(history), cleanId);
       logAudit(byUser || 'Marketing', 'Mengirim sample ke buyer (RWBILL ' + cleanAwb + ' · ' + cleanCourier + ')', cleanId);
     }
 
+    notifyChange('sr', { srId: cleanId });
     return {
       ok: true,
       shipment: shipment,
@@ -1941,8 +1983,9 @@ function createDbInstance(customDbPath, opts) {
 
     if (!added) return { ok: false, error: 'Berkas acuan kosong atau tidak valid.' };
     meta.refDocs = refDocs;
-    db.prepare('UPDATE sample_requests SET meta_json = ? WHERE id = ?').run(JSON.stringify(meta), cleanId);
+    db.prepare('UPDATE sample_requests SET meta_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(meta), cleanId);
     logAudit(byUser || 'Marketing', 'Melampirkan ' + added + ' dokumen acuan sample', cleanId);
+    notifyChange('sr', { srId: cleanId });
     return { ok: true, refDocs: refDocs, state: getStateSnapshot() };
   }
 
@@ -1975,9 +2018,10 @@ function createDbInstance(customDbPath, opts) {
       note: fb.reviewer + (fb.comment ? ' · ' + fb.comment : '')
     });
 
-    db.prepare('UPDATE sample_requests SET meta_json = ?, history_json = ? WHERE id = ?')
+    db.prepare('UPDATE sample_requests SET meta_json = ?, history_json = ?, version = version + 1 WHERE id = ?')
       .run(JSON.stringify(meta), JSON.stringify(history), cleanId);
     logAudit(byUser || 'Marketing', 'Mencatat respon buyer (' + cleanStatus + ')', cleanId);
+    notifyChange('sr', { srId: cleanId });
     return { ok: true, buyerFeedback: fb, state: getStateSnapshot() };
   }
 
@@ -2000,7 +2044,7 @@ function createDbInstance(customDbPath, opts) {
       }
       removedName = target.fileName || cleanPath;
       sh.documents = sh.documents.filter((d) => d.filePath !== cleanPath);
-      db.prepare('UPDATE sample_requests SET shipment_json = ? WHERE id = ?').run(JSON.stringify(sh), cleanId);
+      db.prepare('UPDATE sample_requests SET shipment_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(sh), cleanId);
     } else {
       const meta = row.meta_json ? JSON.parse(row.meta_json) : {};
       const list = Array.isArray(meta.refDocs) ? meta.refDocs : [];
@@ -2008,7 +2052,7 @@ function createDbInstance(customDbPath, opts) {
       if (!target) return { ok: false, error: 'Dokumen acuan tidak ditemukan.' };
       removedName = target.fileName || cleanPath;
       meta.refDocs = list.filter((d) => d.filePath !== cleanPath);
-      db.prepare('UPDATE sample_requests SET meta_json = ? WHERE id = ?').run(JSON.stringify(meta), cleanId);
+      db.prepare('UPDATE sample_requests SET meta_json = ?, version = version + 1 WHERE id = ?').run(JSON.stringify(meta), cleanId);
     }
 
     // Hapus file fisik hanya bila berada aman di dalam SHIPMENTS_DIR
@@ -2335,47 +2379,59 @@ function createDbInstance(customDbPath, opts) {
     });
     const destMarket = (primaryVpo && primaryVpo.market) || (jobPos[0] && jobPos[0].market) || '';
 
-    const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM production_orders').get();
-    const prodId = 'PRD-' + new Date().getFullYear() + '-' + String((countRow ? countRow.cnt : 0) + 1).padStart(4, '0');
+    const yr = new Date().getFullYear();
+    let maxN = 0;
+    db.prepare('SELECT id FROM production_orders').all().forEach((r) => {
+      const m = /^PRD-\d{4}-(\d+)$/.exec(r.id);
+      if (m) maxN = Math.max(maxN, Number(m[1]));
+    });
+    const prodId = 'PRD-' + yr + '-' + String(maxN + 1).padStart(4, '0');
 
-    db.prepare(`
-      INSERT INTO production_orders
-      (id, job_code, buyer, style, approved_sr_id, override_note, status, target_qty, buyer_po, etd_date, destination, tolerance_pct, sewing_buffer_pct, packing_mode, pcs_per_carton, plan_note, started_by, started_at, version)
-      VALUES (?, ?, ?, ?, ?, ?, 'Berjalan', ?, ?, '', ?, 3, 2, 'SOLID', 24, '', ?, ?, 1)
-    `).run(
-      prodId,
-      cleanJob,
-      jobPos[0].buyer,
-      jobPos[0].style,
-      chosenSr ? chosenSr.id : '',
-      chosenSr ? '' : note,
-      targetQty,
-      buyerPoRefs.join(', '),
-      destMarket,
-      byUser || 'Marketing',
-      nowStr()
-    );
-
-    const insTarget = db.prepare(`
-      INSERT OR REPLACE INTO production_targets
-      (id, prod_id, job_code, color, size, buyer_po_qty, sewing_target_qty, pcs_per_carton, updated_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    seedTargets.forEach((t, idx) => {
-      const sewTarget = Math.ceil(t.buyerPoQty * 1.02);
-      insTarget.run(
-        'TGT-' + prodId + '-' + String(idx + 1).padStart(3, '0'),
+    db.exec('BEGIN');
+    try {
+      db.prepare(`
+        INSERT INTO production_orders
+        (id, job_code, buyer, style, approved_sr_id, override_note, status, target_qty, buyer_po, etd_date, destination, tolerance_pct, sewing_buffer_pct, packing_mode, pcs_per_carton, plan_note, started_by, started_at, version)
+        VALUES (?, ?, ?, ?, ?, ?, 'Berjalan', ?, ?, '', ?, 3, 2, 'SOLID', 24, '', ?, ?, 1)
+      `).run(
         prodId,
         cleanJob,
-        t.color,
-        t.size,
-        t.buyerPoQty,
-        sewTarget,
-        24,
+        jobPos[0].buyer,
+        jobPos[0].style,
+        chosenSr ? chosenSr.id : '',
+        chosenSr ? '' : note,
+        targetQty,
+        buyerPoRefs.join(', '),
+        destMarket,
         byUser || 'Marketing',
         nowStr()
       );
-    });
+
+      const insTarget = db.prepare(`
+        INSERT OR REPLACE INTO production_targets
+        (id, prod_id, job_code, color, size, buyer_po_qty, sewing_target_qty, pcs_per_carton, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      seedTargets.forEach((t, idx) => {
+        const sewTarget = Math.ceil(t.buyerPoQty * 1.02);
+        insTarget.run(
+          'TGT-' + prodId + '-' + String(idx + 1).padStart(3, '0'),
+          prodId,
+          cleanJob,
+          t.color,
+          t.size,
+          t.buyerPoQty,
+          sewTarget,
+          24,
+          byUser || 'Marketing',
+          nowStr()
+        );
+      });
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
 
     logAudit(
       byUser || 'Marketing',
@@ -2401,10 +2457,19 @@ function createDbInstance(customDbPath, opts) {
     return { ok: true, state: getStateSnapshot() };
   }
 
+  function ensureProdOpen(prod) {
+    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    if (prod.status === 'Tutup / Ekspor') {
+      return { ok: false, error: 'Order produksi ' + prod.id + ' sudah berstatus Tutup / Ekspor. Ubah status kembali ke Berjalan jika ingin melakukan perubahan.' };
+    }
+    return null;
+  }
+
   function saveProductionTargets({ prodId, buyerPo, etdDate, destination, tolerancePct, sewingBufferPct, packingMode, pcsPerCarton, planNote, targets, byUser }) {
     const cleanProd = String(prodId || '').trim();
     const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
-    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const closedErr = ensureProdOpen(prod);
+    if (closedErr) return closedErr;
     if (!Array.isArray(targets) || !targets.length) {
       return { ok: false, error: 'Minimal 1 baris target warna & ukuran wajib diisi.' };
     }
@@ -2421,7 +2486,10 @@ function createDbInstance(customDbPath, opts) {
       const sz = String(t.size || '').trim();
       if (!col || !sz) return;
       const bQty = Math.max(0, Math.round(Number(t.buyerPoQty) || 0));
-      const sQty = Math.max(bQty, Math.round(Number(t.sewingTargetQty) || Math.ceil(bQty * (1 + cleanBuf / 100))));
+      const hasExplicitSew = t.sewingTargetQty !== undefined && t.sewingTargetQty !== null && t.sewingTargetQty !== '';
+      const sQty = hasExplicitSew
+        ? Math.max(0, Math.round(Number(t.sewingTargetQty) || 0))
+        : Math.ceil(bQty * (1 + cleanBuf / 100));
       const ppc = Math.max(1, Math.round(Number(t.pcsPerCarton) || defPpc));
       if (bQty === 0 && sQty === 0) return;
       const key = col.toUpperCase() + '||' + sz.toUpperCase();
@@ -2492,7 +2560,8 @@ function createDbInstance(customDbPath, opts) {
   function recordProductionOutput({ prodId, workDate, lineName, stage, color, size, qtyGood, qtyReject, note, byUser }) {
     const cleanProd = String(prodId || '').trim();
     const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
-    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const closedErr = ensureProdOpen(prod);
+    if (closedErr) return closedErr;
     const cleanStage = ['CUTTING', 'SEWING', 'FINISHING'].includes(stage) ? stage : 'SEWING';
     const cleanLine = String(lineName || 'Line 1').trim();
     const cleanColor = String(color || '').trim();
@@ -2536,6 +2605,9 @@ function createDbInstance(customDbPath, opts) {
     const id = String(outputId || '').trim();
     const row = db.prepare('SELECT * FROM production_outputs WHERE id = ?').get(id);
     if (!row) return { ok: false, error: 'Catatan output tidak ditemukan.' };
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(row.prod_id);
+    const closedErr = prod ? ensureProdOpen(prod) : null;
+    if (closedErr) return closedErr;
     db.prepare('DELETE FROM production_outputs WHERE id = ?').run(id);
     logAudit(byUser || 'Produksi', 'Menghapus catatan output ' + row.stage + ' (' + row.color + '/' + row.size + ': ' + row.qty_good + ' pcs)', row.prod_id + ' / ' + id);
     notifyChange('production_output', { prodId: row.prod_id });
@@ -2545,7 +2617,8 @@ function createDbInstance(customDbPath, opts) {
   function recordExportCarton({ prodId, cartonNo, cartonCount, packingType, items, grossWeight, netWeight, note, byUser }) {
     const cleanProd = String(prodId || '').trim();
     const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
-    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const closedErr = ensureProdOpen(prod);
+    if (closedErr) return closedErr;
     const cleanCtnNo = String(cartonNo || '').trim();
     if (!cleanCtnNo) return { ok: false, error: 'Nomor Karton (mis. CTN-001 atau 001-010) wajib diisi.' };
     const cCount = Math.max(1, Math.round(Number(cartonCount) || 1));
@@ -2598,6 +2671,9 @@ function createDbInstance(customDbPath, opts) {
     }
     const row = db.prepare('SELECT * FROM export_cartons WHERE id = ?').get(id);
     if (!row) return { ok: false, error: 'Data karton tidak ditemukan.' };
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(row.prod_id);
+    const closedErr = prod ? ensureProdOpen(prod) : null;
+    if (closedErr) return closedErr;
     db.prepare('UPDATE export_cartons SET status = ?, verified_by = ?, verified_at = ? WHERE id = ?')
       .run(st, byUser || 'QC', nowStr(), id);
     logAudit(byUser || 'QC', 'Mengubah status karton ' + row.carton_no + ' menjadi ' + st, row.prod_id + ' / ' + id);
@@ -2609,6 +2685,9 @@ function createDbInstance(customDbPath, opts) {
     const id = String(cartonId || '').trim();
     const row = db.prepare('SELECT * FROM export_cartons WHERE id = ?').get(id);
     if (!row) return { ok: false, error: 'Data karton tidak ditemukan.' };
+    const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(row.prod_id);
+    const closedErr = prod ? ensureProdOpen(prod) : null;
+    if (closedErr) return closedErr;
     db.prepare('DELETE FROM export_cartons WHERE id = ?').run(id);
     logAudit(byUser || 'Produksi', 'Menghapus catatan karton ekspor ' + row.carton_no + ' (' + row.total_pcs + ' pcs)', row.prod_id + ' / ' + id);
     notifyChange('export_carton', { prodId: row.prod_id });
@@ -2625,7 +2704,8 @@ function createDbInstance(customDbPath, opts) {
       return { ok: false, error: 'Order Produksi, VPO, dan Nama Line wajib diisi.' };
     }
     const prod = db.prepare('SELECT * FROM production_orders WHERE id = ?').get(cleanProd);
-    if (!prod) return { ok: false, error: 'Order produksi tidak ditemukan.' };
+    const closedErr = ensureProdOpen(prod);
+    if (closedErr) return closedErr;
 
     const id = 'ISS-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
     db.prepare(`

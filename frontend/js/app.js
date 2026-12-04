@@ -318,10 +318,25 @@
       if (snap.user) {
         state.user = snap.user;
         connectLiveEvents();
+      } else if (snap.user === null && state.user) {
+        state.user = null;
+        setSessionToken('');
+        disconnectLiveEvents();
       }
     } finally {
       isHydrating = false;
     }
+  }
+
+  function authHeaders(extra) {
+    var h = {
+      'x-session-token': getSessionToken(),
+      'x-device-token': getDeviceToken()
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+    }
+    return h;
   }
 
   function bootstrapFromBackend(opts) {
@@ -355,9 +370,11 @@
   function connectLiveEvents() {
     if (location.protocol === 'file:' || typeof window.EventSource !== 'function') return;
     if (!state.user) return;
+    var tok = getSessionToken();
+    if (!tok) return;
     if (sseSource) return;
     try {
-      sseSource = new window.EventSource('/api/events');
+      sseSource = new window.EventSource('/api/events?token=' + encodeURIComponent(tok) + '&dev=' + encodeURIComponent(getDeviceToken()));
       sseSource.addEventListener('connected', function () {
         state.liveConnected = true;
       });
@@ -367,7 +384,8 @@
         // Jangan ganggu user yang sedang mengetik di modal atau sedang membuka live kamera
         var activeEl = document.activeElement;
         var isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT') && activeEl.id !== 'scInput' && activeEl.id !== 'qcScanInput';
-        if (document.querySelector('.modal-bg') || isTyping) return;
+        var camActive = !!(camera.stream || finalCam.stream || qcCam.stream);
+        if (document.querySelector('.modal-bg') || isTyping || camActive) return;
         clearTimeout(sseRefreshTimer);
         sseRefreshTimer = setTimeout(function () {
           bootstrapFromBackend();
@@ -388,15 +406,19 @@
     }
     fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-session-token': getSessionToken(),
-        'x-device-token': getDeviceToken()
-      },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload)
     })
-      .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'Respon server tidak valid' }; }); })
-      .then(function (res) {
+      .then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: 'Respon server tidak valid' }; })
+          .then(function (data) { return { status: r.status, data: data }; });
+      })
+      .then(function (wrap) {
+        if (wrap.status === 401) {
+          logout((wrap.data && wrap.data.error) || 'Sesi berakhir, silakan masuk kembali.');
+          return;
+        }
+        var res = wrap.data;
         if (!res || !res.ok) {
           if (onError) onError((res && res.error) || 'Permintaan gagal diproses');
           else toast((res && res.error) || 'Permintaan gagal diproses');
@@ -413,7 +435,7 @@
 
   // Segarkan otomatis dari server saat pengguna berpindah kembali ke tab browser ini (mencegah data basi antar tab)
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible' && state.user && !document.querySelector('.modal-bg') && !camera.stream && !finalCam.stream) {
+    if (document.visibilityState === 'visible' && state.user && !document.querySelector('.modal-bg') && !camera.stream && !finalCam.stream && !qcCam.stream) {
       bootstrapFromBackend();
     }
   });
@@ -1236,7 +1258,7 @@
     if (state.backendOnline && typeof fetch === 'function' && navigator.onLine) {
       fetch('/api/scan/evidence', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(evidencePayload)
       }).catch(function () {
         addToOutbox('evidence', '/api/scan/evidence', evidencePayload, label);
@@ -2664,23 +2686,24 @@
   function srDetail(s) {
     var idx = R.SR_FLOW.indexOf(s.status);
     var acts = '';
-    if (canAct('sr', 'release') && s.status === 'Diminta') acts += '<button class="btn primary" data-act="srRelease" data-arg="' + s.id + '">Keluarkan label (titik 2)</button>';
-    if (canAct('sr', 'sample') && s.status === 'Label dikeluarkan') acts += '<button class="btn primary" data-act="srReceive" data-arg="' + s.id + '">Konfirmasi terima kantong (titik 3)</button>';
-    if (canAct('sr', 'sample') && s.status === 'Diterima sample') acts += '<button class="btn primary" data-act="srAdvance" data-arg="' + s.id + '">Tandai sample selesai dijahit</button>';
+    var sid = esc(s.id);
+    if (canAct('sr', 'release') && s.status === 'Diminta') acts += '<button class="btn primary" data-act="srRelease" data-arg="' + sid + '">Keluarkan label (titik 2)</button>';
+    if (canAct('sr', 'sample') && s.status === 'Label dikeluarkan') acts += '<button class="btn primary" data-act="srReceive" data-arg="' + sid + '">Konfirmasi terima kantong (titik 3)</button>';
+    if (canAct('sr', 'sample') && s.status === 'Diterima sample') acts += '<button class="btn primary" data-act="srAdvance" data-arg="' + sid + '">Tandai sample selesai dijahit</button>';
     if (canAct('sr', 'sample') && (s.status === 'Diterima sample' || s.status === 'Sample selesai')) {
-      acts += '<button class="btn warn" data-act="srReqRpl" data-arg="' + s.id + '">↻ Minta Label Pengganti (Cacat)</button>';
+      acts += '<button class="btn warn" data-act="srReqRpl" data-arg="' + sid + '">↻ Minta Label Pengganti (Cacat)</button>';
     }
-    if ((canAct('sr', 'sample') || canAct('final', 'act')) && s.status === 'Sample selesai') acts += '<button class="btn ok" data-act="srToFinal" data-arg="' + s.id + '">Pemeriksaan akhir (titik 4)</button>';
+    if ((canAct('sr', 'sample') || canAct('final', 'act')) && s.status === 'Sample selesai') acts += '<button class="btn ok" data-act="srToFinal" data-arg="' + sid + '">Pemeriksaan akhir (titik 4)</button>';
     if (canAct('sr', 'marketing') && s.status === 'Lulus periksa') {
-      acts += '<button class="btn ok" data-act="srDecide" data-arg="' + s.id + '|LULUS">LULUS · kirim ke buyer</button>' +
-        '<button class="btn warn" data-act="srDecide" data-arg="' + s.id + '|TAHAN">TAHAN</button>' +
-        '<button class="btn ng" data-act="srDecide" data-arg="' + s.id + '|TOLAK">TOLAK</button>';
+      acts += '<button class="btn ok" data-act="srDecide" data-arg="' + sid + '|LULUS">LULUS · kirim ke buyer</button>' +
+        '<button class="btn warn" data-act="srDecide" data-arg="' + sid + '|TAHAN">TAHAN</button>' +
+        '<button class="btn ng" data-act="srDecide" data-arg="' + sid + '|TOLAK">TOLAK</button>';
     }
-    if (canAct('sr', 'marketing') && s.status === 'Diminta') acts += '<button class="btn" data-act="srEdit" data-arg="' + s.id + '">Ubah permintaan</button>';
-    if (canAct('sr', 'marketing') && s.status !== 'Terkirim') acts += '<button class="btn" data-act="srAddRefDoc" data-arg="' + s.id + '">+ Lampirkan Acuan BOM</button>';
+    if (canAct('sr', 'marketing') && s.status === 'Diminta') acts += '<button class="btn" data-act="srEdit" data-arg="' + sid + '">Ubah permintaan</button>';
+    if (canAct('sr', 'marketing') && s.status !== 'Terkirim') acts += '<button class="btn" data-act="srAddRefDoc" data-arg="' + sid + '">+ Lampirkan Acuan BOM</button>';
     if (canAct('sr', 'marketing') && s.status === 'Terkirim') {
-      acts += '<button class="btn" data-act="srAddDocs" data-arg="' + s.id + '">+ Tambah Dokumen Kirim</button>';
-      acts += '<button class="btn primary" data-act="srBuyerFeedback" data-arg="' + s.id + '">' + (s.buyerFeedback ? 'Ubah Respon Buyer' : 'Catat Respon Buyer (Approved / Rejected)') + '</button>';
+      acts += '<button class="btn" data-act="srAddDocs" data-arg="' + sid + '">+ Tambah Dokumen Kirim</button>';
+      acts += '<button class="btn primary" data-act="srBuyerFeedback" data-arg="' + sid + '">' + (s.buyerFeedback ? 'Ubah Respon Buyer' : 'Catat Respon Buyer (Approved / Rejected)') + '</button>';
     }
     var esc30 = s.heldSince ? R.escalation(s.heldSince, today(), state.settings.escalationDays) : null;
     var upcMap = upcBySizeFor(s);
@@ -2963,7 +2986,7 @@
     if (!confirm('Hapus lampiran ini dari ' + srId + '?')) return;
     fetch('/api/sr/doc-delete', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ srId: srId, section: section, filePath: filePath, byUser: state.user ? state.user.name : 'Marketing' })
     }).then(function (r) { return r.json(); }).then(function (res) {
       if (!res.ok) { toast(res.error || 'Gagal menghapus lampiran'); return; }
@@ -3297,7 +3320,7 @@
         // Pastikan SR sudah tersimpan di SQLite sebelum melampirkan dokumen acuan
         fetch('/api/state/sync', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(buildStatePayload())
         }).then(function () {
           return Promise.all(refFiles.map(function (f) { return fileToShipmentPayload(f, 'Acuan BOM / Submission'); }));
@@ -3305,7 +3328,7 @@
           return Promise.all(createdIds.map(function (srId) {
             return fetch('/api/sr/ref-doc', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({ srId: srId, files: docs.filter(Boolean), byUser: state.user ? state.user.name : 'Marketing' })
             }).then(function (r) { return r.json(); });
           }));
@@ -3356,7 +3379,7 @@
         .then(function (docs) {
           return fetch('/api/sr/ref-doc', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ srId: s.id, files: docs.filter(Boolean), byUser: state.user ? state.user.name : 'Marketing' })
           }).then(function (r) { return r.json(); });
         })
@@ -3409,7 +3432,7 @@
       if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan…'; }
       fetch('/api/sr/buyer-feedback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       }).then(function (r) { return r.json(); }).then(function (res) {
         if (!res.ok) {
@@ -3620,7 +3643,7 @@
         .then(function (docs) {
           return fetch('/api/sr/shipment', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
               srId: s.id,
               appendOnly: true,
@@ -3709,7 +3732,7 @@
           if (state.backendOnline && typeof fetch === 'function') {
             return fetch('/api/sr/shipment', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify(payload)
             }).then(function (r) { return r.json(); });
           }
@@ -3732,7 +3755,7 @@
       return;
     }
 
-    modal('<h2>Keputusan ' + decision + ' · ' + s.id + '</h2>' +
+    modal('<h2>Keputusan ' + esc(decision) + ' · ' + esc(s.id) + '</h2>' +
       '<form id="decForm" class="grid"><label class="field"><span>Catatan alasan (wajib, D-03)</span><textarea id="decNote" rows="3" required></textarea></label>' +
       '<div class="row"><button class="btn ' + (decision === 'TAHAN' ? 'warn' : 'ng') + '" type="submit">Simpan keputusan</button><button class="btn" type="button" data-act="closeModal">Batal</button></div></form>');
     document.getElementById('decForm').addEventListener('submit', function (e) {
@@ -4454,7 +4477,7 @@
             };
             return fetch('/api/po/upload', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: authHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify(uploadPayload)
             });
           })
@@ -4544,7 +4567,7 @@
         if (state.backendOnline && typeof fetch === 'function') {
           return fetch('/api/packing-list/upload', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(plPayload)
           }).then(function (r) { return r.json(); });
         }
@@ -5111,7 +5134,7 @@
   function qcStationLabel(st) {
     if (st === 'INLINE_SEWING') return 'Inline Sewing';
     if (st === 'ENDLINE_FINISHING') return 'Endline / Finishing';
-    if (st === 'PACKING_AUDIT') return 'Packing Audit';
+    if (st === 'PACKING_CARTON' || st === 'PACKING_AUDIT') return 'Packing & Karton';
     return st || '-';
   }
 
@@ -5220,7 +5243,7 @@
           '<form id="rpProdForm" class="report-filter-bar mb no-print">' +
             '<input type="text" id="rpProdQ" placeholder="Cari ID Produksi, Job, Buyer, Style, Line, Karton, Barcode, Operator" value="' + esc(f.prodQ) + '" style="flex:1;min-width:200px">' +
             '<select id="rpQcSt"><option value="">Semua Pos QC</option>' +
-              ['INLINE_SEWING', 'ENDLINE_FINISHING', 'PACKING_AUDIT'].map(function (st) { return '<option value="' + st + '"' + (f.qcStation === st ? ' selected' : '') + '>' + qcStationLabel(st) + '</option>'; }).join('') +
+              ['INLINE_SEWING', 'ENDLINE_FINISHING', 'PACKING_CARTON'].map(function (st) { return '<option value="' + st + '"' + (f.qcStation === st ? ' selected' : '') + '>' + qcStationLabel(st) + '</option>'; }).join('') +
             '</select>' +
             '<select id="rpQcRes"><option value="">Semua Hasil QC</option>' +
               ['PASS', 'NG'].map(function (rs) { return '<option value="' + rs + '"' + (f.qcResult === rs ? ' selected' : '') + '>' + rs + '</option>'; }).join('') +
@@ -5941,11 +5964,12 @@
       a.packedPcs += r.packedPcs;
       a.qcVerifiedPacked += r.qcVerifiedPacked;
       a.packRemain += r.packRemain;
+      a.labelIssued += r.labelIssued;
       return a;
     }, {
       buyerPoQty: 0, sewingTargetQty: 0, estCartons: 0,
       cutGood: 0, sewGood: 0, sewReject: 0, finGood: 0, sewRemain: 0,
-      packedPcs: 0, qcVerifiedPacked: 0, packRemain: 0
+      packedPcs: 0, qcVerifiedPacked: 0, packRemain: 0, labelIssued: 0
     });
     totals.totalCartons = cartons.reduce(function (a, c) { return a + (Number(c.cartonCount) || 1); }, 0);
     totals.verifiedCartons = cartons.filter(function (c) { return c.status !== 'Dipacking'; }).reduce(function (a, c) { return a + (Number(c.cartonCount) || 1); }, 0);
@@ -6114,7 +6138,7 @@
               '<td class="small">' + r.labelIssued.toLocaleString('id-ID') + (r.labelIssued < r.packedPcs ? ' <span class="badge warn" title="Packing melebihi label keluar">!</span>' : '') + '</td>' +
               '<td>' + stBadge + '</td></tr>';
           }).join('') +
-          '<tr style="background:#f1f5f9;font-weight:700"><td>TOTAL (' + mx.rows.length + ' SKU)</td><td>' + tt.buyerPoQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.sewingTargetQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.cutGood.toLocaleString('id-ID') + '</td><td>' + tt.sewGood.toLocaleString('id-ID') + (tt.sewReject ? ' (Rej ' + tt.sewReject + ')' : '') + '</td><td>' + tt.sewRemain.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packedPcs.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packRemain.toLocaleString('id-ID') + ' pcs</td><td>' + totalLineOut.toLocaleString('id-ID') + '</td><td>' + tt.packPct + '%</td></tr>'
+          '<tr style="background:#f1f5f9;font-weight:700"><td>TOTAL (' + mx.rows.length + ' SKU)</td><td>' + tt.buyerPoQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.sewingTargetQty.toLocaleString('id-ID') + ' pcs</td><td>' + tt.cutGood.toLocaleString('id-ID') + '</td><td>' + tt.sewGood.toLocaleString('id-ID') + (tt.sewReject ? ' (Rej ' + tt.sewReject + ')' : '') + '</td><td>' + tt.sewRemain.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packedPcs.toLocaleString('id-ID') + ' pcs</td><td>' + tt.packRemain.toLocaleString('id-ID') + ' pcs</td><td>' + tt.labelIssued.toLocaleString('id-ID') + '</td><td>' + tt.packPct + '%</td></tr>'
           : '<tr><td colspan="10" class="muted">Belum ada target warna &amp; ukuran. Marketing dapat mengisi melalui tombol <strong>Atur Target Baju &amp; Packing</strong>.</td></tr>') +
           '</tbody></table></div>' +
           '<h3 class="mt">🧵 Riwayat Input Output Harian (Cutting / Jahit / Finishing · ' + mx.outputs.length + ')</h3>' +
@@ -7075,8 +7099,7 @@
     openSr: function (a) {
       state.selectedSr = a;
       if (can('sr')) {
-        state.view = 'sr';
-        render();
+        go('sr');
         try {
           if (window.matchMedia('(max-width: 900px)').matches) {
             var det = document.getElementById('srDetailCard');
@@ -7094,7 +7117,10 @@
     srReceive: srReceive,
     srAdvance: function (a) {
       var s = findSr(a);
-      s.status = R.nextStatus(s.status);
+      if (!s) return;
+      var nxt = R.nextStatus(s.status);
+      if (!nxt) return;
+      s.status = nxt;
       s.history.push({ status: s.status, by: state.user.name, at: now() });
       logAudit('Mengubah status menjadi ' + s.status, s.id);
       render();
@@ -7441,12 +7467,18 @@
     },
     toggleUser: function (a) {
       var u = state.users.filter(function (x) { return x.username === a; })[0];
+      if (!u) return;
+      if (state.user && u.username === state.user.username && !u.disabled) {
+        toast('Anda tidak dapat menonaktifkan akun Anda sendiri yang sedang aktif.');
+        return;
+      }
       u.disabled = !u.disabled;
       logAudit(u.disabled ? 'Mencabut akses pengguna' : 'Memulihkan akses pengguna', u.username);
       render();
     },
     toggleDevice: function (a) {
       var d = state.devices.filter(function (x) { return x.id === a; })[0];
+      if (!d) return;
       d.active = !d.active;
       logAudit(d.active ? 'Mengaktifkan perangkat' : 'Mencabut perangkat', d.id);
       render();
